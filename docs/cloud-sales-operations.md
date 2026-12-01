@@ -25,7 +25,11 @@ The `operations` command updates three dedicated tabs in both **BASED Dynamic Sa
 
 Existing Verified Sales History, Canonical Sales Raw, Rolling7Demand and Current Inventory keep their warehouse definitions. Canonical Sales Raw and stock-cover columns stay formula-driven. The new native sales tabs do not feed warehouse cover formulas. Historical planning assumptions are preserved.
 
+Warehouse publication verifies its saved sales, history, rolling demand, ERP daily totals and canonical formulas independently of the later stock refresh. `operations` collects and verifies current stock; `operations-monitor` checks stock, demand and cover together. For a historical reporting window, an exact `Sales stale through YYYY-MM-DD` label can verify that saved window. An old stock snapshot, incomplete window, different date or wrong cover still fails monitoring. Source labels remain visible.
+
 The Target retailer tabs and cloud XLSX use the parsed Target source already frozen behind the native report. The tracker refresh does not fetch a second Target report. Amazon fulfillment and current stock retain their separate source checks and dates.
+
+Amazon fulfillment uses seven complete UTC dates ending on the most recent complete UTC day or the current Pacific reporting date. This keeps the saved Pacific report verifiable after UTC midnight. The inventory capture must still be no more than 30 minutes old. Recently sold listings require an exact verified provider title and a distinct single-item, kit or multipack identity; the registered Dusk body lotion listing is one 13.5 fl oz item.
 
 ## Cloud configuration
 

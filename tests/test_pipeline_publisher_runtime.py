@@ -46,7 +46,6 @@ def test_lost_write_response_is_read_back_and_not_appended_twice():
         ]
     )
     publisher.verify_canonical = Mock()
-    publisher.verify_inventory = Mock()
     api.batch.side_effect = [GoogleAPIError("response lost"), None]
     publisher.publish(version, "source")
     assert api.batch.call_args_list[0].args[0] == DYNAMIC_ID
@@ -58,7 +57,6 @@ def test_lost_write_response_is_read_back_and_not_appended_twice():
         "erp",
         "canonical",
     }
-    publisher.verify_inventory.assert_called_once_with(planned["rolling_after"])
     assert receipts["inventory"] is stock_receipt
 
 
