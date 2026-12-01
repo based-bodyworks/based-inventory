@@ -124,9 +124,9 @@ DEFAULT_OUTPUT_DIR = DATA_DIR / "sales-velocity"
 # refill wait between calls stays closer to the cost of a single call.
 DEFAULT_CREDITS_FLOOR = 2000
 
-# Preserve the prior ~50k-orders-per-day ceiling with 25-order cursor pages.
-# Reaching this limit fails closed instead of publishing a partial day.
-DEFAULT_MAX_PAGES_PER_DAY = 2000
+# Let the client derive a bounded page budget from the source order count,
+# so low-credit and short pages cannot impose an artificial daily order cap.
+DEFAULT_MAX_PAGES_PER_DAY = None
 
 DEFINITION = "ordered"  # see module docstring; "shipped" is the unused alternative
 
@@ -747,7 +747,7 @@ def _clear_watchdog(previous) -> None:
 
 
 def _fetch_orders_resilient(
-    client: ShipHeroClient, day: str, since: str, until: str, max_pages: int
+    client: ShipHeroClient, day: str, since: str, until: str, max_pages: int | None
 ) -> list[dict]:
     """Fetch one complete day; retry if the source day or its page order changes.
 
@@ -1141,7 +1141,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-pages",
         type=int,
         default=DEFAULT_MAX_PAGES_PER_DAY,
-        help=f"Max order pages per day (default {DEFAULT_MAX_PAGES_PER_DAY}).",
+        help="Max order pages per day (default: source order count plus 500 overlap pages).",
     )
     p.add_argument(
         "--include-shop",

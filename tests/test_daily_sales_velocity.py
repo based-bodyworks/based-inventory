@@ -1144,3 +1144,9 @@ def test_fetch_orders_window_defaults_until_to_now(monkeypatch) -> None:
     # No explicit upper bound -> a concrete 'YYYY-MM-DDTHH:MM:SS' now-timestamp.
     assert len(captured["until"]) == 19
     assert captured["until"] > captured["since"]
+
+
+def test_daily_default_uses_source_count_page_budget():
+    args = dsv.build_arg_parser().parse_args([])
+    assert args.max_pages is None
+    assert dsv.build_arg_parser().parse_args(["--max-pages", "7"]).max_pages == 7
