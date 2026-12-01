@@ -11,6 +11,7 @@ import math
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 SPREADSHEET_ID = "1vI9dM06MtptojGSxBAfNqOu0l0ZPyAGj0-D88ZF82eY"
 SHEET_ID = 1740410294
@@ -42,8 +43,11 @@ def build_plan(snapshot, sales, annotations, start, end, now=None, previous_coun
     start_day, end_day = date.fromisoformat(start), date.fromisoformat(end)
     if (end_day - start_day).days != 6:
         raise ValueError("Sales selection requires seven complete dates")
-    if end_day != now.astimezone(UTC).date() - timedelta(days=1):
-        raise ValueError("Sales window must contain the latest seven completed UTC days")
+    latest_utc = now.astimezone(UTC).date() - timedelta(days=1)
+    reporting_day = now.astimezone(ZoneInfo("America/Los_Angeles")).date() - timedelta(days=1)
+    # The saved Pacific report remains current after UTC advances at midnight.
+    if end_day not in {latest_utc, reporting_day}:
+        raise ValueError("Sales window must end on the latest UTC or Pacific reporting date")
     if snapshot.get("truncated") is not False:
         raise ValueError("Inventory response is truncated or completeness is unknown")
     if (

@@ -29,6 +29,8 @@ Warehouse publication verifies its saved sales, history, rolling demand, ERP dai
 
 The Target retailer tabs and cloud XLSX use the parsed Target source already frozen behind the native report. The tracker refresh does not fetch a second Target report. Amazon fulfillment and current stock retain their separate source checks and dates.
 
+Amazon fulfillment uses seven complete UTC dates ending on the most recent complete UTC day or the current Pacific reporting date. This keeps the saved Pacific report verifiable after UTC midnight. The inventory capture must still be no more than 30 minutes old. Recently sold listings require an exact verified provider title and a distinct single-item, kit or multipack identity; the registered Dusk body lotion listing is one 13.5 fl oz item.
+
 ## Cloud configuration
 
 Use the same paid, private PostgreSQL database for `DATABASE_URL` on the proposed jobs and `VELOCITY_DATABASE_URL` on the active report. Cron jobs have no persistent disk. Use a direct database connection, keep public database ingress disabled and retain backup/recovery support.
