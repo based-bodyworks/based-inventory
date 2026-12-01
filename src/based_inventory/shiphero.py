@@ -1106,7 +1106,7 @@ class ShipHeroClient:
         self,
         since_iso: str,
         warehouse_id: str = MERCHDROP_WAREHOUSE_ID,
-        max_pages: int = 500,
+        max_pages: int | None = None,
         until_iso: str | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> list[dict[str, Any]]:
@@ -1115,6 +1115,11 @@ class ShipHeroClient:
         Orders are paginated with ShipHero's cursor, since order_date is not
         necessarily sorted within a page. Both connection page sizes are
         explicit to keep estimated GraphQL credit cost below the account cap.
+
+        By default the page budget is the initial source order count plus 500
+        pages for cursor overlap, allowing even one-order pages to finish.
+        Explicit max_pages overrides that budget. Count, cursor and line
+        completeness checks still fail closed; callers retain time limits.
 
         High-volume caveat: a wide window (e.g. 48h) at Based's order rate spans
         many pages, so this issues sequential calls and can burn a meaningful
@@ -1205,7 +1210,11 @@ class ShipHeroClient:
 
         cursor: str | None = None
         expected_count = count_orders()
-        for _ in range(max_pages):
+        # Low-credit pages and short provider responses can contain one new
+        # order each. Size the default from the source count, with a bounded
+        # allowance for overlapping pages. Explicit caller limits stay exact.
+        page_limit = expected_count + 500 if max_pages is None else max_pages
+        for _ in range(page_limit):
             while True:
                 try:
                     payload = self._execute(query, {**filters, "after": cursor})
@@ -1283,7 +1292,7 @@ class ShipHeroClient:
             cursor = next_cursor
             time.sleep(0.2)
         else:
-            raise RuntimeError(f"ShipHero orders pagination exceeded {max_pages} pages")
+            raise RuntimeError(f"ShipHero orders pagination exceeded {page_limit} pages")
         final_count = count_orders()
         if final_count != expected_count:
             raise OrdersCountChangedError(expected_count, final_count)

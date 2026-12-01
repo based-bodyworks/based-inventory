@@ -1481,3 +1481,46 @@ def test_long_order_pagination_failures_never_return_partial_lines(
 
     with pytest.raises(RuntimeError, match=error):
         client.fetch_orders_window("2026-11-11T00:00:00")
+
+
+@pytest.mark.parametrize("orders_per_page", [1, 10])
+def test_default_order_page_budget_covers_large_low_credit_day(monkeypatch, orders_per_page):
+    # 2,001 small pages exceed the daily job's former 2,000-page ceiling.
+    total = 2001 * orders_per_page
+    client = ShipHeroClient(token="synthetic")
+    fetched = 0
+    page_calls = 0
+
+    def execute(query, variables=None, **kwargs):
+        nonlocal fetched, page_calls
+        if "total_count" in query:
+            return {"data": {"orders": {"data": {"total_count": total}}}}
+        page_calls += 1
+        end = min(fetched + orders_per_page, total)
+        nodes = [_order_node(str(i)) for i in range(fetched, end)]
+        fetched = end
+        return _with_quota(_orders_page(nodes, more=fetched < total, cursor=str(fetched)), 0)
+
+    monkeypatch.setattr(client, "_execute", execute)
+    monkeypatch.setattr("based_inventory.shiphero.time.sleep", lambda _: None)
+    result = client.fetch_orders_window("2026-11-30T00:00:00")
+    assert len(result) == total
+    assert page_calls == 2001
+
+
+def test_automatic_page_budget_still_bounds_duplicate_only_pages(monkeypatch):
+    client = ShipHeroClient(token="synthetic")
+    calls = 0
+
+    def execute(query, variables=None, **kwargs):
+        nonlocal calls
+        if "total_count" in query:
+            return {"data": {"orders": {"data": {"total_count": 1}}}}
+        calls += 1
+        return _orders_page([_order_node("same")], more=True, cursor=str(calls))
+
+    monkeypatch.setattr(client, "_execute", execute)
+    monkeypatch.setattr("based_inventory.shiphero.time.sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="pagination exceeded"):
+        client.fetch_orders_window("2026-11-30T00:00:00")
+    assert calls <= 501
