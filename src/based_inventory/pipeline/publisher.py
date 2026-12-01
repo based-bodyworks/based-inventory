@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from contextlib import suppress
+from datetime import date, timedelta
 
 from .google_api import DYNAMIC_ID, ERP_ID, GoogleAPIError
 from .merchant_publish import build_merchant_plan, equal_rows, pad, serial, validate_plan_readback
@@ -139,7 +140,8 @@ class MerchantPublisher:
                     raise ValueError(
                         "Stock cover readback differs from available stock and verified demand"
                     )
-            if row[15] != "Complete":
+            source_day = (date(1899, 12, 30) + timedelta(days=product[8])).isoformat()
+            if row[15] not in {"Complete", f"Sales stale through {source_day}"}:
                 raise ValueError("Current Inventory source is stale or incomplete")
 
     def publish(self, version, source_url):
@@ -181,15 +183,15 @@ class MerchantPublisher:
         for attempt in range(6):
             try:
                 self.verify_canonical(version)
-                self.verify_inventory(plan["rolling_after"])
                 break
             except ValueError:
                 if attempt == 5:
                     raise
                 self.sleep(2)
         self.store.assert_current(version.version_id)
-        # The inventory source adapter owns the stock receipt. Demand/cover
-        # verification above must not replace it with a rolling-sales digest.
+        # Operations owns fresh stock capture; the monitor checks demand/cover
+        # against it. Warehouse history must be publishable before that refresh.
+        # Never replace the inventory source receipt with a rolling-sales digest.
         for destination, content in (
             ("history", plan["history_after"]),
             ("rolling", plan["rolling_after"]),
