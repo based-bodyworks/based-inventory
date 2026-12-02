@@ -28,6 +28,7 @@ MERCHANT_DESTINATIONS = (
 SOURCE_DESTINATIONS = ("target", "amazon", "workbook")
 HEARTBEAT_MAX_AGE = timedelta(minutes=20)
 MAX_RUN_AGE = timedelta(hours=3)
+WAREHOUSE_MAX_RUN_AGE = timedelta(hours=8, minutes=10)
 DEADLINE = time(8, 45)
 
 
@@ -73,7 +74,7 @@ def check_pipeline(
     *,
     now_utc: datetime,
     heartbeat_max_age: timedelta = HEARTBEAT_MAX_AGE,
-    max_run_age: timedelta = MAX_RUN_AGE,
+    max_run_age: timedelta | None = None,
     native_report: bool = False,
 ) -> HealthReport:
     """Check one reporting day without starting or repairing its jobs.
@@ -86,7 +87,9 @@ def check_pipeline(
     now = _utc(now_utc)
     if type(day) is not date or day >= now.date():
         raise ValueError("A complete reporting day is required")
-    if heartbeat_max_age <= timedelta(0) or max_run_age <= timedelta(0):
+    if heartbeat_max_age <= timedelta(0) or (
+        max_run_age is not None and max_run_age <= timedelta(0)
+    ):
         raise ValueError("Running time limits must be positive")
     local = now.astimezone(ZoneInfo(PACIFIC))
     deadline = datetime.combine(
@@ -110,8 +113,11 @@ def check_pipeline(
             try:
                 age = now - _utc(run["started_at"])
                 heartbeat_age = now - _utc(run["updated_at"])
+                duration_limit = max_run_age or (
+                    WAREHOUSE_MAX_RUN_AGE if kind == "warehouse" else MAX_RUN_AGE
+                )
                 active = (
-                    timedelta(0) <= age <= max_run_age
+                    timedelta(0) <= age <= duration_limit
                     and timedelta(0) <= heartbeat_age <= heartbeat_max_age
                 )
             except (KeyError, TypeError, ValueError):

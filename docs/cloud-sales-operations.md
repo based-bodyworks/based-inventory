@@ -14,12 +14,16 @@ The proposed sales service now runs `warehouse`, which saves a verified warehous
 
 | Job | Time | Result |
 | --- | --- | --- |
-| Warehouse tracking | 11:00 UTC | Save yesterday's complete UTC warehouse orders and update warehouse trackers. |
+| Warehouse tracking | 00:05 Pacific | Save yesterday's complete UTC warehouse orders and update warehouse trackers. |
 | Active SKU report | 08:00 Pacific | Save and post the native all-channel report. |
 | Tracker refresh | 08:20 Pacific | Verify the saved report in Slack; refresh stock, Amazon fulfillment and Target destinations; mirror the exact report into both trackers. |
 | Monitor | 09:15 Pacific | Read actual tracker values and Slack bytes again. Fail if required jobs, versions, sources or provider values are missing, stale or different. |
 
 Summer and winter UTC candidates use a Pacific clock guard. A run may start within 60 minutes of its intended local time. The adjacent daylight-saving candidate exits untouched. A delay of an hour or more requires operator attention.
+
+The proposed warehouse schedule is `5 7,8 * * *` with command `python -m based_inventory.pipeline warehouse --at-local-time 00:05`. This requires separate approval and a direct update to the existing service after no pull is active. Merging this file does not update Render settings. Do not sync the opt-in Blueprint or change writer flags. Until that change is approved and verified, the existing warehouse schedule remains 11:00 UTC.
+
+Order scans and their complete retries share a 7.5-hour limit and at most three full scans. Complete pages must still advance within 15 minutes. The extraction child has eight hours including catalog collection; the parent still terminates and, if necessary, kills a timed-out child. Warehouse monitoring permits 8 hours and 10 minutes with a heartbeat no older than 20 minutes. Legacy sales and tracker runs retain the three-hour limit. Explicit monitor duration overrides apply to all jobs. Source count changes, incomplete scans, missing source days and stale stock still prevent success. Longer extraction can increase compute use and cannot guarantee recovery during a provider outage or continued account contention.
 
 The `operations` command updates three dedicated tabs in both **BASED Dynamic Sales** and **BB SALES VEL / ERP**: `Daily SKU Sales`, `Daily Sales Sources` and `Daily Sales Methods`. It copies the exact cells of the saved Slack workbook, including unavailable values and source qualifications. Each view includes the reporting date, immutable report version and workbook SHA-256 checksum. These are current report snapshots, not append-only history. PostgreSQL retains the historical captures and workbooks.
 

@@ -8,8 +8,8 @@ import pytest
 from based_inventory.pipeline import extract
 
 
-@pytest.mark.parametrize("finish_at", [11000, None])
-def test_extractor_allows_slow_progress_but_stops_after_four_hours(monkeypatch, finish_at):
+@pytest.mark.parametrize("finish_at", [11000, 25000, None])
+def test_extractor_allows_complete_retry_but_stops_after_eight_hours(monkeypatch, finish_at):
     clock = {"seconds": 0}
 
     class Child:
@@ -43,7 +43,7 @@ def test_extractor_allows_slow_progress_but_stops_after_four_hours(monkeypatch, 
         with pytest.raises(TimeoutError):
             extract.extract_day(date(2026, 11, 23))
         assert child.terminated
-        assert clock["seconds"] == 14430
+        assert clock["seconds"] == 28830
     else:
         assert extract.extract_day(date(2026, 11, 23)) is verified
         assert not child.terminated
