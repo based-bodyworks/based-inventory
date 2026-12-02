@@ -165,3 +165,37 @@ def test_runtime_with_shared_database_never_falls_back_to_local_history(setup, m
     monkeypatch.setattr(job, "VelocityArchive", open_archive)
     assert job.main(["--day", "2026-11-20", "--archive-only"]) == 1
     assert locations == ["postgresql://shared-database"]
+
+
+@pytest.mark.parametrize("failures", [1, 2, 3])
+def test_loading_source_waits_without_publishing_partial_data(
+    setup, tmp_path, monkeypatch, failures
+):
+    from based_inventory.all_channel_sales import METRICS, _report_metadata
+    from tests.test_all_channel_sales import DAY, ZONE, report
+
+    source, _ = setup
+    monkeypatch.setattr(job, "_clients", lambda: (None, None, None))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "test-token")
+    monkeypatch.setattr(job, "SlackReport", lambda *a, **k: pytest.fail("archive-only sent"))
+    waits, calls = [], []
+    monkeypatch.setattr(job.time, "sleep", waits.append)
+
+    def collect(*args):
+        calls.append(args)
+        if len(calls) <= failures:
+            metric = METRICS["TikTok"]
+            raw = report(metric, [])
+            raw["dataThrough"][metric] = "2026-11-18T07:00:00Z"
+            _report_metadata(raw, metric, DAY, ZONE)
+        return source
+
+    monkeypatch.setattr(job, "collect_sales_day", collect)
+    result = job.main(
+        ["--day", str(source.day), "--history", str(tmp_path / "history"), "--archive-only"]
+    )
+    assert len(calls) == min(failures + 1, 3)
+    assert waits == [300, 600][: min(failures, 2)]
+    assert result == (1 if failures == 3 else 0)
+    with VelocityArchive(tmp_path / "history") as archive:
+        assert (job.SalesReportArchive(archive).latest_day(source.day) is None) == (failures == 3)

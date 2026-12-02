@@ -1088,10 +1088,11 @@ class ShipHeroClient:
     # Five embedded lines keep a 25-order request at an estimated 151 credits
     # (1 + 25 * (1 + 5)); fetch any remaining lines with smaller order queries.
     _ORDERS_EMBEDDED_LINE_ITEMS_CAP = 5
-    # After two code-30 waits, 10 orders x 3 lines lowers the estimated cost
-    # to 41 credits (1 + 10 * (1 + 3)) for this and all later order pages.
+    # Keep five embedded lines even after credit fallback. Four/five-line
+    # carts otherwise need an extra request each; 10 x 5 still costs only
+    # 61 estimated credits, below the 100-credit scan pacing floor.
     _ORDERS_LOW_CREDIT_PAGE_SIZE = 10
-    _ORDERS_LOW_CREDIT_EMBEDDED_LINE_ITEMS_CAP = 3
+    _ORDERS_LOW_CREDIT_EMBEDDED_LINE_ITEMS_CAP = 5
     # Keep one small page's cost plus headroom in the pool during an order
     # scan, so successful pages do not repeatedly wait for the normal floor.
     _ORDERS_LOW_CREDIT_PACING_FLOOR = 100

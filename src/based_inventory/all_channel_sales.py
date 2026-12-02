@@ -31,6 +31,11 @@ from based_inventory.pipeline.target_refresh import SourceIncomplete, asset, col
 from based_inventory.registry import build_registry
 from based_inventory.shiphero import MERCHDROP_WAREHOUSE_ID
 
+
+class SourceNotReady(SourceIncomplete):
+    """Valid source metadata says the requested day is still loading."""
+
+
 CHANNELS = ("Shopify", "TikTok", "Amazon", "Target")
 METRICS = {
     "Shopify": "shopify_sales_main.raw.net_product_quantity",
@@ -467,8 +472,14 @@ def _report_metadata(report, metric, day, timezone, *, download_row_bound=None):
         captured_through = datetime.fromisoformat(through.replace("Z", "+00:00"))
     except (AttributeError, ValueError):
         raise SourceIncomplete("Online source freshness proof is unavailable") from None
-    if captured_through.tzinfo is None or captured_through < _end_of_day(day, timezone):
-        raise SourceIncomplete("Online source has not loaded the complete reporting day")
+    if captured_through.tzinfo is None:
+        raise SourceIncomplete("Online source freshness proof is unavailable")
+    if captured_through < _end_of_day(day, timezone):
+        raise SourceNotReady(
+            f"Online source {metric} has not loaded reporting day {day}: "
+            f"data through {captured_through.isoformat()}, "
+            f"required {_end_of_day(day, timezone).astimezone(UTC).isoformat()} ({timezone})"
+        )
 
 
 def _integrity_verdict(report, metric):
