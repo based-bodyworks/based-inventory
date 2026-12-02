@@ -357,14 +357,6 @@ def test_cli_unhealthy_monitor_exits_nonzero(monkeypatch, capsys):
         ("2026-03-08T16:45:00+00:00", "08:45", False),
         ("2026-11-01T16:44:59+00:00", "08:45", False),
         ("2026-11-01T17:45:00+00:00", "08:45", False),
-        ("2026-07-01T07:05:00+00:00", "00:05", True),
-        ("2026-07-01T08:05:00+00:00", "00:05", False),
-        ("2026-12-02T07:05:00+00:00", "00:05", False),
-        ("2026-12-02T08:05:00+00:00", "00:05", True),
-        ("2026-03-08T07:05:00+00:00", "00:05", False),
-        ("2026-03-08T08:05:00+00:00", "00:05", True),
-        ("2026-11-01T07:05:00+00:00", "00:05", True),
-        ("2026-11-01T08:05:00+00:00", "00:05", False),
     ],
 )
 def test_local_schedule_allows_under_one_hour_startup_delay(instant, clock, expected):
@@ -384,3 +376,24 @@ def test_warehouse_command_never_publishes_merchant_slack_report():
     assert result["status"] == "verified"
     assert "warehouse" in store.events and "merchant" in store.events and "archive" in store.events
     assert "slack" not in store.events
+
+
+@pytest.mark.parametrize(
+    "instant, expected_day",
+    [
+        ("2026-07-01T07:05:00+00:00", date(2026, 6, 30)),
+        ("2026-12-02T07:05:00+00:00", date(2026, 12, 1)),
+        ("2027-03-14T07:05:00+00:00", date(2027, 3, 13)),
+        ("2026-11-01T07:05:00+00:00", date(2026, 10, 31)),
+    ],
+)
+def test_overnight_warehouse_uses_complete_utc_day_even_before_pacific_midnight(
+    instant, expected_day
+):
+    store = Store()
+    store.version.day = expected_day
+    result = run_command(
+        "warehouse", store=store, google=None, slack=None, now_utc=datetime.fromisoformat(instant)
+    )
+    assert result["day"] == expected_day.isoformat()
+    assert result["status"] == "verified"
