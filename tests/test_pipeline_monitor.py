@@ -140,6 +140,31 @@ def test_running_job_requires_recent_heartbeat_and_bounded_duration(started, hea
     assert check_pipeline(DAY, store, native, now_utc=NOW).state == state
 
 
+@pytest.mark.parametrize(
+    "started, heartbeat, state",
+    [(400, 1, "running"), (400, 21, "stale"), (491, 1, "stale")],
+)
+def test_warehouse_retry_has_longer_bound_but_still_requires_heartbeat(started, heartbeat, state):
+    store = Store()
+    store.runs["warehouse"] = dict(
+        status="running",
+        started_at=NOW - timedelta(minutes=started),
+        updated_at=NOW - timedelta(minutes=heartbeat),
+    )
+    assert check_pipeline(DAY, store, native, now_utc=NOW, native_report=True).state == state
+
+
+def test_explicit_monitor_duration_limit_still_applies_to_warehouse():
+    store = Store()
+    store.runs["warehouse"] = dict(
+        status="running", started_at=NOW - timedelta(hours=4), updated_at=NOW
+    )
+    report = check_pipeline(
+        DAY, store, native, now_utc=NOW, native_report=True, max_run_age=timedelta(hours=3)
+    )
+    assert report.state == "stale"
+
+
 @pytest.mark.parametrize("destination", DESTINATIONS)
 def test_missing_receipts_prevent_success(destination):
     store = Store()

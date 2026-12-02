@@ -32,14 +32,19 @@ from based_inventory.shiphero import (  # noqa: E402
 
 # --- fixtures ---------------------------------------------------------------
 @pytest.mark.parametrize(
-    ("page_seconds", "page_count", "fails"),
-    [(420, 20, False), (901, 1, True), (800, 17, True)],
+    ("page_seconds", "page_count", "first_scan_changes", "fails"),
+    [
+        (420, 20, False, False),
+        (600, 20, True, False),
+        (901, 1, False, True),
+        (800, 35, False, True),
+    ],
 )
 def test_order_scan_deadline_tracks_progress_and_keeps_absolute_bound(
-    monkeypatch, page_seconds, page_count, fails
+    monkeypatch, page_seconds, page_count, first_scan_changes, fails
 ):
-    # A healthy 140-minute scan must finish. A stalled page or a scan over
-    # 3.5 hours must still fail without returning partial orders.
+    # A late count correction needs a fresh complete scan. Both scans share
+    # one 7.5-hour bound; a stalled page still fails after 15 minutes.
     clock = {"now": 0, "deadline": None}
     original_handler = object()
     monkeypatch.setattr(dsv.signal, "signal", lambda *_: original_handler)
@@ -49,13 +54,24 @@ def test_order_scan_deadline_tracks_progress_and_keeps_absolute_bound(
 
     monkeypatch.setattr(dsv.signal, "alarm", alarm)
     monkeypatch.setattr(dsv.time, "monotonic", lambda: clock["now"])
-    monkeypatch.setattr(dsv.time, "sleep", lambda _: None)
+
+    def sleep(seconds):
+        clock["now"] += seconds
+
+    monkeypatch.setattr(dsv.time, "sleep", sleep)
     page = 0
+    count_calls = 0
+    scan_count = page_count
 
     def post(_url, *, json, **_kwargs):
-        nonlocal page
+        nonlocal page, count_calls, scan_count
         if "total_count" in json["query"]:
-            data = {"total_count": page_count}
+            count_calls += 1
+            if first_scan_changes and count_calls > 1:
+                scan_count = page_count + 1
+            if count_calls == 3:
+                page = 0
+            data = {"total_count": scan_count}
         else:
             clock["now"] += page_seconds
             if clock["deadline"] is not None and clock["now"] >= clock["deadline"]:
@@ -76,7 +92,7 @@ def test_order_scan_deadline_tracks_progress_and_keeps_absolute_bound(
                         }
                     }
                 ],
-                "pageInfo": {"hasNextPage": page < page_count, "endCursor": str(page)},
+                "pageInfo": {"hasNextPage": page < scan_count, "endCursor": str(page)},
             }
         response = requests.Response()
         response.status_code = 200
@@ -93,8 +109,10 @@ def test_order_scan_deadline_tracks_progress_and_keeps_absolute_bound(
             dsv._fetch_orders_resilient(client, "2026-11-23", "since", "until", 100)
     else:
         result = dsv._fetch_orders_resilient(client, "2026-11-23", "since", "until", 100)
-        assert len(result) == 20
-        assert result[-1]["id"] == "20"
+        expected = page_count + int(first_scan_changes)
+        assert len(result) == expected
+        assert result[-1]["id"] == str(expected)
+        assert count_calls == (4 if first_scan_changes else 2)
     assert clock["deadline"] is None
 
 

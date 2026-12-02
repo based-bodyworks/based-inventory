@@ -712,10 +712,10 @@ def _load_catalog(client: ShipHeroClient) -> tuple[list[WarehouseStock], BundleR
 
 
 # Let large scans continue while complete order pages advance. A stalled page
-# still fails after 15 minutes, and a whole day remains bounded at 3.5 hours.
-# The cloud parent allows four hours including inventory/catalog collection.
+# still fails after 15 minutes. Complete retries share one 7.5-hour limit.
+# The cloud parent allows eight hours including inventory/catalog collection.
 _DAY_FETCH_WATCHDOG_SECS = 900
-_DAY_FETCH_MAX_SECS = 12600
+_DAY_FETCH_MAX_SECS = 27000
 
 
 class _FetchTimeoutError(Exception):

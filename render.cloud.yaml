@@ -12,7 +12,8 @@ services:
     dockerfilePath: ./Dockerfile.pipeline
     dockerContext: .
     autoDeployTrigger: "off"
-    schedule: "0 11 * * *"
+    # UTC source dates: 00:05 Pacific in summer; 23:05 the prior local day in winter.
+    schedule: "5 7 * * *"
     dockerCommand: python -m based_inventory.pipeline warehouse
     envVars: &pipeline_env
       - key: PIPELINE_ALLOW_WRITES
