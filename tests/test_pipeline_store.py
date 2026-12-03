@@ -8,6 +8,57 @@ from based_inventory.pipeline.store import BusyPipelineError, Store
 from tests.test_pipeline_models import verified
 
 
+def test_waiting_lock_never_enters_until_released_and_unlocks_after_error(monkeypatch):
+    from based_inventory.pipeline import store as module
+
+    calls, sleeps = [], []
+    available = iter((False, False, True))
+
+    class Connection:
+        def execute(self, query, args):
+            calls.append(query)
+            self.result = {"locked": next(available)} if "try_advisory" in query else {}
+            return self
+
+        def fetchone(self):
+            return self.result
+
+    instance = object.__new__(Store)
+    instance.connection = Connection()
+    monkeypatch.setattr(module.time, "monotonic", lambda: 0)
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    with (
+        pytest.raises(RuntimeError, match="failed inside"),
+        instance.lock_merchant_pull(wait_seconds=90),
+    ):
+        assert sleeps == [30, 30]
+        raise RuntimeError("failed inside")
+    assert "pg_advisory_unlock" in calls[-1]
+
+
+def test_waiting_lock_deadline_never_unlocks_another_workers_lock(monkeypatch):
+    from based_inventory.pipeline import store as module
+
+    calls = []
+
+    class Connection:
+        def execute(self, query, args):
+            calls.append(query)
+            return self
+
+        def fetchone(self):
+            return {"locked": False}
+
+    instance = object.__new__(Store)
+    instance.connection = Connection()
+    ticks = iter((0, 1, 31))
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    with pytest.raises(BusyPipelineError), instance.lock_merchant_pull(wait_seconds=30):
+        pytest.fail("entered while source busy")
+    assert all("unlock" not in query for query in calls)
+
+
 @pytest.fixture
 def stores():
     dsn = os.getenv("TEST_PIPELINE_DATABASE_URL")

@@ -32,7 +32,10 @@ from based_inventory.pipeline.google_api import GoogleAPI  # noqa: E402
 from based_inventory.pipeline.runner import local_time_matches  # noqa: E402
 from based_inventory.pipeline.slack_report import SlackReport, SlackReportError  # noqa: E402
 from based_inventory.pipeline.store import Store  # noqa: E402
-from based_inventory.pipeline.target_refresh import SourceIncomplete  # noqa: E402
+from based_inventory.pipeline.target_refresh import (  # noqa: E402
+    SourceIncomplete,
+    TargetReportNotReady,
+)
 from based_inventory.sales_report_archive import (  # noqa: E402
     SalesReportArchive,
     SalesReportPackage,
@@ -103,7 +106,7 @@ def _collect_with_retries(day):
         except SourceIncomplete as error:
             if not delay:
                 raise
-            if isinstance(error, SourceNotReady):
+            if isinstance(error, SourceNotReady | TargetReportNotReady):
                 # Daily loads need minutes, unlike short transport failures.
                 # Keep three attempts and never save/send an incomplete day.
                 delay = (300, 600)[attempt - 1]

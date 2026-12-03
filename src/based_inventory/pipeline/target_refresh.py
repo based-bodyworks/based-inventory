@@ -29,6 +29,10 @@ class SourceIncomplete(ValueError):  # noqa: N818 (public source contract)
     """Source coverage cannot support an authoritative update."""
 
 
+class TargetReportNotReady(SourceIncomplete):
+    """The required dated retail email has not arrived; no sales may be inferred."""
+
+
 def asset(name):
     return json.loads((ASSETS / name).read_text())
 
@@ -111,6 +115,8 @@ def collect_target(day: date, google, query: str):
             matches[d].append(parsed)
     for d, candidates in matches.items():
         if len(candidates) != 1:
+            if not candidates:
+                raise TargetReportNotReady(f"Target {d}: complete dated report missing")
             raise SourceIncomplete(
                 f"Target {d}: "
                 + (

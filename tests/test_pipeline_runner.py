@@ -17,7 +17,8 @@ class Store:
         self.locked = False
 
     @contextmanager
-    def lock_merchant_pull(self):
+    def lock_merchant_pull(self, *, wait_seconds=0):
+        self.wait_seconds = wait_seconds
         self.locked = True
         self.events.append("lock")
         try:
@@ -157,6 +158,68 @@ def test_missing_version_extracts_inside_lock_with_heartbeat():
         "sales", store=store, google=None, slack=Slack(), day=DAY, now_utc=NOW, extractor=extract
     )
     assert store.events.index("heartbeat") < store.events.index("save")
+
+
+def test_scheduled_warehouse_waits_for_existing_recovery_before_extracting():
+    store = Store()
+    run_command("warehouse", store=store, google=None, slack=None, day=DAY, now_utc=NOW)
+    assert store.wait_seconds == 5 * 60 * 60
+
+
+def test_extract_failure_retains_safe_stage_without_provider_body():
+    from based_inventory.pipeline.runner import PipelineFailureError
+
+    store = Store(False)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("secret-token")
+
+    with pytest.raises(PipelineFailureError) as caught:
+        run_command(
+            "warehouse", store=store, google=None, slack=None, day=DAY, now_utc=NOW, extractor=fail
+        )
+    assert caught.value.code == "warehouse_extract_failed"
+    assert "secret-token" not in str(caught.value)
+
+
+def test_native_monitor_keeps_missing_warehouse_reasons(monkeypatch, capsys):
+    import json
+    from contextlib import nullcontext
+
+    from based_inventory.pipeline import platform_trackers, runner
+
+    for key in (
+        "DATABASE_URL",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "GOOGLE_REFRESH_TOKEN",
+        "SLACK_BOT_TOKEN",
+        "SLACK_REPORT_CHANNEL_ID",
+    ):
+        monkeypatch.setenv(key, "test")
+    monkeypatch.setattr(runner, "Store", lambda _: nullcontext(Store(False)))
+    monkeypatch.setattr(runner, "GoogleAPI", lambda *_: object())
+    monkeypatch.setattr(runner, "SlackReport", lambda *_: object())
+    monkeypatch.setattr(
+        runner,
+        "run_command",
+        lambda *a, **k: {
+            "status": "failed",
+            "day": str(DAY),
+            "version_id": None,
+            "reason_codes": ["sales_version_missing", "warehouse_not_started"],
+        },
+    )
+
+    def missing(*a, **k):
+        raise ValueError("secret provider body")
+
+    monkeypatch.setattr(platform_trackers, "check_or_publish", missing)
+    assert runner.main(["operations-monitor", "--day", str(DAY)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert "warehouse_not_started" in result["reason_codes"]
+    assert "native_report_verification_failed" in result["reason_codes"]
+    assert "secret" not in str(result)
 
 
 def test_publish_disabled_before_any_run_or_lock(monkeypatch):

@@ -16,7 +16,15 @@ from .publisher import MerchantPublisher
 from .report_archive import DriveArchive
 from .slack_report import SlackReport
 from .source_refresh import refresh_sources
-from .store import Store
+from .store import BusyPipelineError, Store
+
+
+class PipelineFailureError(RuntimeError):
+    """Fixed internal stage code, without provider text or credentials."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__("pipeline_failed: " + code)
 
 
 def local_time_matches(now_utc: datetime, clock: str, timezone="America/Los_Angeles") -> bool:
@@ -86,8 +94,10 @@ def run_command(
         }
     require_writes()
     # Session advisory lock covers both collection and every publication destination.
-    with store.lock_merchant_pull():
+    lock_options = {"wait_seconds": 18000} if command == "warehouse" else {}
+    with store.lock_merchant_pull(**lock_options):
         run_id = store.begin_run(command, day)
+        stage = "version"
         try:
             version = (
                 store.load(version_id) if version_id else (None if fresh else store.latest(day))
@@ -95,20 +105,26 @@ def run_command(
             if version is None:
                 if command not in {"sales", "warehouse"}:
                     raise ValueError("Trackers require a saved verified merchant version")
+                stage = "extract"
                 version = (extractor or extract_day)(day, heartbeat=lambda: store.heartbeat(run_id))
+                stage = "save"
                 store.save_version(version)
             if version.day != day:
                 raise ValueError("Saved version does not match reporting day")
             store.assert_current(version.version_id)
             store.heartbeat(run_id)
             if command in {"sales", "warehouse"}:
+                stage = "archive"
                 source_url = DriveArchive(google).ensure_report(store, version)
                 store.heartbeat(run_id)
+                stage = "merchant_publish"
                 MerchantPublisher(store, google).publish(version, source_url)
                 store.heartbeat(run_id)
                 if command == "sales":
+                    stage = "slack_delivery"
                     slack.publish(store, version)
             else:
+                stage = "source_refresh"
                 source_options = (
                     {"frozen_target": frozen_target} if frozen_target is not None else {}
                 )
@@ -129,7 +145,7 @@ def run_command(
             return {"status": "verified", "day": day.isoformat(), "version_id": version.version_id}
         except Exception:
             store.finish_run(run_id, "failed", error_code=f"{command}_failed")
-            raise RuntimeError("pipeline_failed") from None
+            raise PipelineFailureError(f"{command}_{stage}_failed") from None
 
 
 def main(argv=None) -> int:
@@ -153,6 +169,7 @@ def main(argv=None) -> int:
     parser.add_argument("--at-local-time", metavar="HH:MM")
     args = parser.parse_args(argv)
     now = datetime.now(UTC)
+    stage = "configuration"
     try:
         if args.at_local_time and not local_time_matches(now, args.at_local_time):
             print(json.dumps({"status": "skipped", "reason": "outside_local_schedule"}))
@@ -186,6 +203,7 @@ def main(argv=None) -> int:
                 from .platform_trackers import check_or_publish, report_inputs
 
                 reporting_day = args.day or expected_reporting_day(now)
+                stage = "native_report_inputs"
                 if args.fresh:
                     raise ValueError("Operations cannot collect fresh warehouse sales")
                 if args.version_id:
@@ -197,9 +215,11 @@ def main(argv=None) -> int:
                     _, frozen_target = report_inputs(storage, reporting_day, slack)
                 # These six views consume the complete delivered native package,
                 # not the warehouse pull. A warehouse failure must not strand them.
+                stage = "native_tracker_publish"
                 report_version = check_or_publish(
                     os.environ["DATABASE_URL"], reporting_day, google, slack, publish=True
                 )
+            stage = "pipeline_command"
             result = run_command(
                 {"operations": "trackers", "operations-monitor": "monitor"}.get(
                     args.command, args.command
@@ -220,17 +240,33 @@ def main(argv=None) -> int:
             elif args.command == "operations-monitor":
                 from .platform_trackers import check_or_publish
 
-                report_version = check_or_publish(
-                    os.environ["DATABASE_URL"],
-                    date.fromisoformat(result["day"]),
-                    google,
-                    slack,
-                    publish=False,
-                )
-                result["report_version_id"] = report_version
+                try:
+                    report_version = check_or_publish(
+                        os.environ["DATABASE_URL"],
+                        date.fromisoformat(result["day"]),
+                        google,
+                        slack,
+                        publish=False,
+                    )
+                    result["report_version_id"] = report_version
+                except Exception:
+                    result["status"] = "failed"
+                    result["reason_codes"] = list(
+                        dict.fromkeys(
+                            [*result.get("reason_codes", []), "native_report_verification_failed"]
+                        )
+                    )
+                    result["message"] = "Sales and tracker checks failed; see reason_codes."
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] in {"verified", "healthy"} else 1
-    except Exception:
+    except Exception as error:
         # Provider exception bodies and configuration values never enter cron logs.
-        print(json.dumps({"status": "failed", "error_code": "pipeline_command_failed"}))
+        code = (
+            error.code
+            if isinstance(error, PipelineFailureError)
+            else "pipeline_busy"
+            if isinstance(error, BusyPipelineError)
+            else f"{stage}_failed"
+        )
+        print(json.dumps({"status": "failed", "error_code": code}))
         return 1
