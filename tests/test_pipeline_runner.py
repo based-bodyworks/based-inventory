@@ -166,6 +166,23 @@ def test_scheduled_warehouse_waits_for_existing_recovery_before_extracting():
     assert store.wait_seconds == 5 * 60 * 60
 
 
+def test_warehouse_lock_wait_reduces_extraction_budget(monkeypatch):
+    from based_inventory.pipeline import runner
+
+    ticks = iter((0, 18000))
+    monkeypatch.setattr(runner.time, "monotonic", lambda: next(ticks))
+    limits = []
+
+    def extract(day, *, heartbeat, max_runtime_seconds):
+        limits.append(max_runtime_seconds)
+        return SimpleNamespace(day=day, version_id="new")
+
+    monkeypatch.setattr(runner, "extract_day", extract)
+    run_command("warehouse", store=Store(False), google=None, slack=None, day=DAY, now_utc=NOW)
+    # Five hours waiting plus six collecting leaves an hour below Render's cap.
+    assert limits == [6 * 60 * 60]
+
+
 def test_extract_failure_retains_safe_stage_without_provider_body():
     from based_inventory.pipeline.runner import PipelineFailureError
 

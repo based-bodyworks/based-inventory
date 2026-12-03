@@ -106,7 +106,9 @@ def load_extract(stem: Path, day: date, commit: str, captured_at: datetime) -> V
     )
 
 
-def extract_day(day: date, *, heartbeat=None) -> VerifiedDay:
+def extract_day(day: date, *, heartbeat=None, max_runtime_seconds=28800) -> VerifiedDay:
+    if not 0 < max_runtime_seconds <= 28800:
+        raise ValueError("Invalid extraction runtime budget")
     if day >= datetime.now(UTC).date():
         raise ValueError("Extraction requires a complete UTC day")
     commit = (
@@ -139,8 +141,8 @@ def extract_day(day: date, *, heartbeat=None) -> VerifiedDay:
                 except subprocess.TimeoutExpired:
                     if heartbeat:
                         heartbeat()
-                    if time.monotonic() - started > 28800:
-                        raise TimeoutError("Merchant extraction exceeded eight hours") from None
+                    if time.monotonic() - started >= max_runtime_seconds:
+                        raise TimeoutError("Merchant extraction exceeded runtime budget") from None
         finally:
             if process.poll() is None:
                 process.terminate()

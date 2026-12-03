@@ -8,6 +8,36 @@ import pytest
 from based_inventory.pipeline.extract import load_extract
 
 
+def test_reduced_extraction_deadline_terminates_worker(monkeypatch):
+    import subprocess
+
+    from based_inventory.pipeline import extract
+
+    ticks = iter((0, 61))
+    monkeypatch.setattr(extract.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "test")
+
+    class Process:
+        stopped = False
+
+        def wait(self, timeout):
+            if not self.stopped:
+                raise subprocess.TimeoutExpired("extract", timeout)
+            return -15
+
+        def poll(self):
+            return -15 if self.stopped else None
+
+        def terminate(self):
+            self.stopped = True
+
+    process = Process()
+    monkeypatch.setattr(extract.subprocess, "Popen", lambda *a, **k: process)
+    with pytest.raises(TimeoutError):
+        extract.extract_day(date(2026, 11, 16), max_runtime_seconds=60)
+    assert process.stopped
+
+
 def package(tmp_path):
     stem = tmp_path / "daily-sales-velocity_2026-11-16_2026-11-16"
     checkpoint = {

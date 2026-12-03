@@ -74,20 +74,21 @@ def test_mail_feed_pagination_not_silently_dropped():
         collect_target(date(2026, 11, 15), Paged({}), "from:target")
 
 
-def test_duplicate_matching_reports_require_review():
+@pytest.mark.parametrize("include_prior", [True, False])
+def test_duplicate_matching_reports_require_review(include_prior):
     from pathlib import Path
 
     fixture = (
         Path(__file__).parents[1]
         / "src/based_inventory/pipeline/cloud_helpers/fixtures/target_oct28_2026.txt"
     )
-    m = Mail(
-        {
-            "one": mail(fixture.read_text()),
-            "two": mail(fixture.read_text(), "two"),
-            "prior": mail(fixture.with_name("target_oct27_2026.txt").read_text(), "prior"),
-        }
-    )
+    messages = {
+        "one": mail(fixture.read_text()),
+        "two": mail(fixture.read_text(), "two"),
+    }
+    if include_prior:
+        messages["prior"] = mail(fixture.with_name("target_oct27_2026.txt").read_text(), "prior")
+    m = Mail(messages)
     with pytest.raises(SourceIncomplete, match="multiple"):
         collect_target(date(2026, 10, 28), m, "from:target")
 

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import time
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -95,6 +96,7 @@ def run_command(
     require_writes()
     # Session advisory lock covers both collection and every publication destination.
     lock_options = {"wait_seconds": 18000} if command == "warehouse" else {}
+    started = time.monotonic()
     with store.lock_merchant_pull(**lock_options):
         run_id = store.begin_run(command, day)
         stage = "version"
@@ -106,7 +108,17 @@ def run_command(
                 if command not in {"sales", "warehouse"}:
                     raise ValueError("Trackers require a saved verified merchant version")
                 stage = "extract"
-                version = (extractor or extract_day)(day, heartbeat=lambda: store.heartbeat(run_id))
+                extract_options = {}
+                if command == "warehouse" and extractor is None:
+                    # Render cron jobs stop at twelve hours. Budget waiting and
+                    # extraction together, reserving one hour for publication.
+                    remaining = 11 * 60 * 60 - (time.monotonic() - started)
+                    if remaining <= 0:
+                        raise TimeoutError("Warehouse collection budget exhausted")
+                    extract_options["max_runtime_seconds"] = min(28800, remaining)
+                version = (extractor or extract_day)(
+                    day, heartbeat=lambda: store.heartbeat(run_id), **extract_options
+                )
                 stage = "save"
                 store.save_version(version)
             if version.day != day:
