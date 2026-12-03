@@ -7,7 +7,7 @@ import re
 from collections import Counter, defaultdict
 from datetime import date
 
-from based_inventory.physical_scope import is_nonphysical_sale
+from based_inventory.physical_scope import is_nonphysical_sale, physical_sales_rows
 
 from .models import CHANNELS, VerifiedDay
 

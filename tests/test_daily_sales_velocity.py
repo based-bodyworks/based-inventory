@@ -1183,3 +1183,11 @@ def test_daily_default_uses_source_count_page_budget():
     args = dsv.build_arg_parser().parse_args([])
     assert args.max_pages is None
     assert dsv.build_arg_parser().parse_args(["--max-pages", "7"]).max_pages == 7
+
+
+def test_digital_scope_change_invalidates_old_physical_checkpoint(monkeypatch):
+    import based_inventory.physical_scope as scope
+
+    current = dsv.catalog_fingerprint([], _registry())
+    monkeypatch.setattr(scope, "NONPHYSICAL_SHOPIFY_SKUS", frozenset())
+    assert dsv.catalog_fingerprint([], _registry()) != current

@@ -174,11 +174,10 @@ def _ordered_skus(view: _View):
 def _merchant_units(merchant: VerifiedDay | None) -> dict[str, int]:
     result: dict[str, int] = defaultdict(int)
     if merchant is not None:
-        for row in merchant.rows:
-            from based_inventory.physical_scope import is_nonphysical_sale
+        from based_inventory.physical_scope import physical_sales_rows
 
-            if not is_nonphysical_sale(row.sku, row.channel):
-                result[row.sku] += row.units
+        for row in physical_sales_rows(merchant.rows):
+            result[row.sku] += row.units
     return dict(result)
 
 
