@@ -105,9 +105,7 @@ def build_merchant_plan(
             raise ValueError("duplicate durable history key")
         indexes[key] = index
     day = serial(version.day)
-    source = {
-        (r.sku, r.channel): r for r in version.rows if not is_nonphysical_sale(r.sku, r.channel)
-    }
+    source = {(r.sku, r.channel): r for r in physical_sales_rows(version.rows)}
     physical_totals = {
         channel: sum(r.units for r in source.values() if r.channel == channel)
         for channel in CHANNELS
