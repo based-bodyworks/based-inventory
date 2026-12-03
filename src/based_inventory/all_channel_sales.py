@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
+from based_inventory.physical_scope import NONPHYSICAL_SHOPIFY_SKUS
 from based_inventory.pipeline.cloud_helpers.normalize_afn import base_sku
 from based_inventory.pipeline.cloud_helpers.parse_target_report import normalized
 from based_inventory.pipeline.models import SalesRow, canonical, digest
@@ -42,10 +43,6 @@ METRICS = {
     "TikTok": "tiktokshop_orders.raw.quantity_tiktok",
     "Amazon": "amazonsp_order_items.raw.quantity_ordered",
 }
-# Shopify Admin readback 2026-12-03: product 15570163990757, variant
-# 68472459952357. Account gift reveal, requiresShipping=false, tracked=false.
-# Exact identity only: do not infer nonphysical status from names or prices.
-NONPHYSICAL_SHOPIFY_SKUS = frozenset({"BASED-HOLIDAY-GIFT-DIGITAL"})
 
 
 def nonphysical_units(records, channel):

@@ -7,6 +7,8 @@ import re
 from collections import Counter, defaultdict
 from datetime import date
 
+from based_inventory.physical_scope import is_nonphysical_sale
+
 from .models import CHANNELS, VerifiedDay
 
 HISTORY_HEADER = [
@@ -103,7 +105,14 @@ def build_merchant_plan(
             raise ValueError("duplicate durable history key")
         indexes[key] = index
     day = serial(version.day)
-    source = {(r.sku, r.channel): r for r in version.rows}
+    source = {
+        (r.sku, r.channel): r for r in version.rows if not is_nonphysical_sale(r.sku, r.channel)
+    }
+    physical_totals = {
+        channel: sum(r.units for r in source.values() if r.channel == channel)
+        for channel in CHANNELS
+    }
+    digital_excluded = sum(r.units for r in version.rows if is_nonphysical_sale(r.sku, r.channel))
     day_keys = {key[1:] for key in indexes if key[0] == day} | set(source)
     if not product_map or len(product_map[0]) < 2:
         raise ValueError("Missing product mapping for zero-channel coverage")
@@ -221,10 +230,10 @@ def build_merchant_plan(
         note = "Target retail data is pending; blank means unverified, not zero."
     row[0:5] = [
         day,
-        version.totals["TIKTOK"],
-        version.totals["Shopify"],
-        version.totals["Amazon FBM"],
-        sum(version.totals.values()),
+        physical_totals["TIKTOK"],
+        physical_totals["Shopify"],
+        physical_totals["Amazon FBM"],
+        sum(physical_totals.values()),
     ]
     row[7] = source_url
     marker = " Merchant verification: "
@@ -238,7 +247,7 @@ def build_merchant_plan(
     row[9] = (
         note
         + marker
-        + f"UTC day {version.day}; {version.coverage.fetched_unique} raw warehouse orders matched before and after complete order and line pagination; {sum(version.excluded_orders.values())} non-sales orders excluded. Version {version.version_id}. Ordered merchant units exclude Amazon FBA and Target replenishment; Target retail is separate."
+        + f"{digital_excluded} digital gift reveal entries excluded from physical sales. UTC day {version.day}; {version.coverage.fetched_unique} raw warehouse orders matched before and after complete order and line pagination; {sum(version.excluded_orders.values())} non-sales orders excluded. Version {version.version_id}. Ordered merchant units exclude Amazon FBA and Target replenishment; Target retail is separate."
     )
     erp.extend(
         [
