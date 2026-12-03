@@ -160,6 +160,117 @@ def test_missing_version_extracts_inside_lock_with_heartbeat():
     assert store.events.index("heartbeat") < store.events.index("save")
 
 
+@pytest.mark.parametrize("failure", [None, "missing_version", "busy", "source_incomplete"])
+def test_missing_native_report_does_not_strand_independent_stock(monkeypatch, capsys, failure):
+    import json
+    from contextlib import nullcontext
+
+    from based_inventory.pipeline import platform_trackers, runner
+    from based_inventory.pipeline.store import BusyPipelineError
+
+    store = Store(version=failure != "missing_version")
+    if failure == "busy":
+
+        @contextmanager
+        def busy():
+            raise BusyPipelineError("provider secret must not enter output")
+            yield
+
+        store.lock_merchant_pull = busy
+    for key in (
+        "DATABASE_URL",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "GOOGLE_REFRESH_TOKEN",
+        "SLACK_BOT_TOKEN",
+        "SLACK_REPORT_CHANNEL_ID",
+    ):
+        monkeypatch.setenv(key, "test")
+    monkeypatch.setattr(runner, "Store", lambda _: nullcontext(store))
+    monkeypatch.setattr(runner, "GoogleAPI", lambda *_: object())
+    monkeypatch.setattr(runner, "SlackReport", lambda *_: object())
+    monkeypatch.setattr(
+        "based_inventory.velocity_archive.VelocityArchive", lambda *a, **k: nullcontext(object())
+    )
+
+    def missing(*a):
+        raise ValueError("Today's saved all-channel report is missing")
+
+    monkeypatch.setattr(platform_trackers, "report_inputs", missing)
+    monkeypatch.setattr(
+        platform_trackers,
+        "check_or_publish",
+        lambda *a, **k: pytest.fail("native views must remain frozen"),
+    )
+
+    def refresh(*a, **kwargs):
+        assert kwargs["stock_only"] is True
+        return {
+            "status": "incomplete" if failure == "source_incomplete" else "verified",
+            "sources": {"amazon": {"status": "verified"}, "inventory": {"status": "verified"}},
+        }
+
+    monkeypatch.setattr(runner, "refresh_sources", refresh)
+    assert runner.main(["operations", "--day", str(DAY)]) == 1
+    output = capsys.readouterr().out
+    result = json.loads(output)
+    assert result["status"] == "incomplete"
+    assert result["independent_stock"]["status"] == ("failed" if failure else "verified")
+    assert "native_report_unavailable" in result["reason_codes"]
+    if not failure:
+        assert "stock" in store.events
+        assert result["independent_stock"]["scope"] == "independent_stock"
+        assert set(result["independent_stock"]["sources"]) == {"amazon", "inventory"}
+    assert "trackers" not in store.events
+    assert "merchant" not in store.events and "slack" not in store.events
+    assert "provider secret" not in output
+
+
+def test_native_report_arriving_during_stock_refresh_continues_normal_publication(monkeypatch):
+    from contextlib import nullcontext
+
+    from based_inventory.pipeline import platform_trackers, runner
+
+    events = []
+    for key in (
+        "DATABASE_URL",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "GOOGLE_REFRESH_TOKEN",
+        "SLACK_BOT_TOKEN",
+        "SLACK_REPORT_CHANNEL_ID",
+    ):
+        monkeypatch.setenv(key, "test")
+    monkeypatch.setattr(runner, "Store", lambda _: nullcontext(Store()))
+    monkeypatch.setattr(runner, "GoogleAPI", lambda *_: object())
+    monkeypatch.setattr(runner, "SlackReport", lambda *_: object())
+    monkeypatch.setattr(
+        "based_inventory.velocity_archive.VelocityArchive", lambda *a, **k: nullcontext(object())
+    )
+
+    def inputs(storage, day, slack):
+        assert day == DAY
+        events.append("inputs")
+        if len(events) == 1:
+            raise ValueError("missing")
+        return object(), {"date": str(DAY)}
+
+    def command(name, **kwargs):
+        assert kwargs["day"] == DAY
+        events.append(name)
+        if name == "trackers":
+            assert kwargs["frozen_target"] == {"date": str(DAY)}
+        return {"status": "verified"}
+
+    monkeypatch.setattr(platform_trackers, "report_inputs", inputs)
+    monkeypatch.setattr(runner, "run_command", command)
+    monkeypatch.setattr(
+        platform_trackers, "check_or_publish", lambda *a, **k: events.append("native") or "report"
+    )
+    assert runner.main(["operations", "--day", str(DAY)]) == 0
+    assert events == ["inputs", "stock", "inputs", "native", "trackers"]
+
+
 def test_scheduled_warehouse_waits_for_existing_recovery_before_extracting():
     store = Store()
     run_command("warehouse", store=store, google=None, slack=None, day=DAY, now_utc=NOW)

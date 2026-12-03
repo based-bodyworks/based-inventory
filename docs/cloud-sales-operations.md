@@ -33,6 +33,8 @@ Warehouse publication verifies its saved sales, history, rolling demand, ERP dai
 
 The Target retailer tabs and cloud XLSX use the parsed Target source already frozen behind the native report. The tracker refresh does not fetch a second Target report. Amazon fulfillment and current stock retain their separate source checks and dates.
 
+When the delivered native report is unavailable, `operations` attempts only Amazon fulfillment and current inventory against the saved verified warehouse version. This uses the same collection lock, destination date checks, frozen write plans and native readback checks as a full refresh. It never reads or writes Target or its workbook and never changes the six native report views. The separate `stock` run record does not count as tracker completion. The command still fails with `status: incomplete` and `native_report_unavailable`, including the independent stock outcome. It does not extract warehouse orders or wait behind an active warehouse pull. If the complete native report arrives during the stock refresh, the command checks it again and continues normal publication.
+
 Amazon fulfillment uses seven complete UTC dates ending on the most recent complete UTC day or the current Pacific reporting date. This keeps the saved Pacific report verifiable after UTC midnight. The inventory capture must still be no more than 30 minutes old. Recently sold listings require an exact verified provider title and a distinct single-item, kit or multipack identity; the registered Dusk body lotion listing is one 13.5 fl oz item.
 
 ## Cloud configuration

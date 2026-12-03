@@ -31,6 +31,7 @@ def refresh_sources(
     target_query: str,
     target_workbook_id: str,
     frozen_target=None,
+    stock_only=False,
 ) -> dict:
     require_mode(mode)
     version = store.load(version_id)
@@ -42,6 +43,9 @@ def refresh_sources(
     from based_inventory.shiphero_auth import resolve_access_token
 
     result = {"version_id": version_id, "mode": mode, "sources": {}}
+
+    if stock_only:
+        result["scope"] = "independent_stock"
 
     def run(name, action):
         try:
@@ -120,9 +124,10 @@ def refresh_sources(
             raise SourceIncomplete("Target source is not safe for this reporting day")
         return publish_target(target, google, mode=mode, before_write=before_write)
 
-    run("target", target_action)
-    if target is None and result["sources"]["target"].get("status") == "verified":
-        target = result["sources"]["target"]["verification"]["target"]
+    if not stock_only:
+        run("target", target_action)
+        if target is None and result["sources"]["target"].get("status") == "verified":
+            target = result["sources"]["target"]["verification"]["target"]
     shiphero = None
 
     def get_stock_client():
@@ -158,7 +163,8 @@ def refresh_sources(
             google, target_workbook_id, target, mode=mode, before_write=before_write
         )
 
-    run("workbook", workbook_action)
+    if not stock_only:
+        run("workbook", workbook_action)
     result["status"] = (
         "verified"
         if all(r["status"] == "verified" for r in result["sources"].values())

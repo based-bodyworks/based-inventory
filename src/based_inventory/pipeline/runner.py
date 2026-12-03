@@ -66,7 +66,7 @@ def run_command(
     now = now_utc or datetime.now(UTC)
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("A timezone-aware clock is required")
-    if command not in {"sales", "warehouse", "trackers", "monitor", "compare"}:
+    if command not in {"sales", "warehouse", "trackers", "stock", "monitor", "compare"}:
         raise ValueError("Unknown pipeline command")
     day = day or (
         now.astimezone(UTC).date() - timedelta(days=1)
@@ -140,6 +140,8 @@ def run_command(
                 source_options = (
                     {"frozen_target": frozen_target} if frozen_target is not None else {}
                 )
+                if command == "stock":
+                    source_options["stock_only"] = True
                 result = refresh_sources(
                     day,
                     store,
@@ -154,7 +156,18 @@ def run_command(
                 if result.get("status") != "verified":
                     raise ValueError("Tracker sources are incomplete")
             store.finish_run(run_id, "verified", version_id=version.version_id)
-            return {"status": "verified", "day": day.isoformat(), "version_id": version.version_id}
+            outcome = {
+                "status": "verified",
+                "day": day.isoformat(),
+                "version_id": version.version_id,
+            }
+            if command == "stock":
+                outcome["scope"] = "independent_stock"
+                outcome["sources"] = {
+                    name: {"status": receipt["status"]}
+                    for name, receipt in result["sources"].items()
+                }
+            return outcome
         except Exception:
             store.finish_run(run_id, "failed", error_code=f"{command}_failed")
             raise PipelineFailureError(f"{command}_{stage}_failed") from None
@@ -223,8 +236,49 @@ def main(argv=None) -> int:
                     if selected.day != reporting_day:
                         raise ValueError("Saved version does not match reporting day")
                     store.assert_current(args.version_id)
-                with VelocityArchive(os.environ["DATABASE_URL"], read_only=True) as storage:
-                    _, frozen_target = report_inputs(storage, reporting_day, slack)
+
+                def native_inputs():
+                    with VelocityArchive(os.environ["DATABASE_URL"], read_only=True) as storage:
+                        return report_inputs(storage, reporting_day, slack)
+
+                try:
+                    _, frozen_target = native_inputs()
+                except (ValueError, RuntimeError):
+                    # Stock and AFN do not depend on a Target report. They retain
+                    # the same lock, saved version, frozen intent and readback rules.
+                    try:
+                        stock = run_command(
+                            "stock",
+                            store=store,
+                            google=google,
+                            slack=slack,
+                            day=reporting_day,
+                            version_id=args.version_id,
+                            now_utc=now,
+                        )
+                    except (PipelineFailureError, BusyPipelineError) as error:
+                        stock = {
+                            "status": "failed",
+                            "error_code": error.code
+                            if isinstance(error, PipelineFailureError)
+                            else "pipeline_busy",
+                        }
+                    # A report may arrive while the independent reads run.
+                    try:
+                        _, frozen_target = native_inputs()
+                    except (ValueError, RuntimeError):
+                        print(
+                            json.dumps(
+                                {
+                                    "status": "incomplete",
+                                    "day": reporting_day.isoformat(),
+                                    "reason_codes": ["native_report_unavailable"],
+                                    "independent_stock": stock,
+                                },
+                                sort_keys=True,
+                            )
+                        )
+                        return 1
                 # These six views consume the complete delivered native package,
                 # not the warehouse pull. A warehouse failure must not strand them.
                 stage = "native_tracker_publish"
