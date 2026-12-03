@@ -772,3 +772,18 @@ def test_saved_mismatched_integrity_cannot_be_loaded_as_a_complete_capture():
     source["integrity"] = integrity
     with pytest.raises(ValueError, match="integrity"):
         SalesDay.from_payload(payload)
+
+
+def test_late_source_error_names_metric_date_and_both_freshness_boundaries():
+    from based_inventory.all_channel_sales import METRICS, _report_metadata
+
+    metric = METRICS["TikTok"]
+    raw = report(metric, [])
+    raw["dataThrough"][metric] = "2026-11-18T07:00:00Z"
+    with pytest.raises(SourceIncomplete) as caught:
+        _report_metadata(raw, metric, DAY, ZONE)
+    message = str(caught.value)
+    assert metric in message
+    assert str(DAY) in message
+    assert "2026-11-18T07:00:00+00:00" in message
+    assert "2026-11-18T08:00:00+00:00" in message

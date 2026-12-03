@@ -836,13 +836,13 @@ def test_credit_fallback_retries_same_order_cursor_with_smaller_pages(monkeypatc
     assert all("data(first: 25, after: $after)" in call["query"] for call in page_calls[:4])
     assert all("line_items(first: 5)" in call["query"] for call in page_calls[:4])
     assert "data(first: 10, after: $after)" in page_calls[-1]["query"]
-    assert "line_items(first: 3)" in page_calls[-1]["query"]
+    assert "line_items(first: 5)" in page_calls[-1]["query"]
     assert 1 + client._ORDERS_PAGE_SIZE * (1 + client._ORDERS_EMBEDDED_LINE_ITEMS_CAP) == 151
     assert (
         1
         + client._ORDERS_LOW_CREDIT_PAGE_SIZE
         * (1 + client._ORDERS_LOW_CREDIT_EMBEDDED_LINE_ITEMS_CAP)
-        == 41
+        == 61
     )
     assert waits == [0.2, 15, 15]
 

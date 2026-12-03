@@ -22,7 +22,11 @@ from based_inventory.all_channel_report import (  # noqa: E402
     build_sales_workbook,
     render_sales_report,
 )
-from based_inventory.all_channel_sales import SalesDay, collect_sales_day  # noqa: E402
+from based_inventory.all_channel_sales import (  # noqa: E402
+    SalesDay,
+    SourceNotReady,
+    collect_sales_day,
+)
 from based_inventory.pipeline.amazon_refresh import PolarAPI  # noqa: E402
 from based_inventory.pipeline.google_api import GoogleAPI  # noqa: E402
 from based_inventory.pipeline.runner import local_time_matches  # noqa: E402
@@ -97,10 +101,16 @@ def _collect_with_retries(day):
             polar, shiphero, google = _clients()
             return collect_sales_day(day, polar, shiphero, google, _target_query(day))
         except SourceIncomplete as error:
-            if not delay or str(error) not in transient:
+            if not delay:
+                raise
+            if isinstance(error, SourceNotReady):
+                # Daily loads need minutes, unlike short transport failures.
+                # Keep three attempts and never save/send an incomplete day.
+                delay = (300, 600)[attempt - 1]
+            elif str(error) not in transient:
                 raise
             print(
-                f"Temporary source failure; retrying collection {attempt}/2 in {delay}s",
+                f"{error}; retrying collection {attempt}/2 in {delay}s",
                 file=sys.stderr,
             )
             time.sleep(delay)
