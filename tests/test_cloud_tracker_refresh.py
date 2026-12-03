@@ -60,6 +60,40 @@ def test_publish_guard_precedes_source_reads(monkeypatch):
         )
 
 
+def test_stock_only_scope_never_reads_or_publishes_target(monkeypatch):
+    from unittest.mock import Mock
+
+    import based_inventory.pipeline.source_refresh as module
+
+    store = Mock(unsafe=True)
+    store.load.return_value = Mock(day=date(2026, 11, 16))
+    monkeypatch.setattr(module, "collect_target", lambda *a, **k: pytest.fail("Target read"))
+    monkeypatch.setattr(module, "publish_target", lambda *a, **k: pytest.fail("Target write"))
+    monkeypatch.setattr(
+        module, "archive_target_workbook", lambda *a, **k: pytest.fail("Target workbook write")
+    )
+    monkeypatch.setattr(module, "collect_amazon", lambda *a: object())
+    monkeypatch.setattr(module, "collect_inventory", lambda *a: object())
+    monkeypatch.setattr(module, "publish_amazon", lambda *a, **k: {"status": "verified"})
+    monkeypatch.setattr(module, "publish_inventory", lambda *a, **k: {"status": "verified"})
+    monkeypatch.setattr("based_inventory.shiphero_auth.resolve_access_token", lambda *a: "fake")
+    result = module.refresh_sources(
+        date(2026, 11, 16),
+        store,
+        "v",
+        Mock(),
+        mode="compare",
+        polar_token="fake",
+        target_query="",
+        target_workbook_id="",
+        stock_only=True,
+    )
+    assert set(result["sources"]) == {"amazon", "inventory"}
+    assert result["scope"] == "independent_stock"
+    assert result["status"] == "verified"
+    store.record_receipt.assert_not_called()
+
+
 def test_wrong_destination_blocks():
     with pytest.raises(ValueError, match="Marketing Operations"):
         verify_destination({"driveId": "personal", "parents": ["other"]})
@@ -877,7 +911,8 @@ def test_crash_after_stock_write_replays_frozen_capture_without_provider_pull(mo
     assert google.data[(7, 4)]["effectiveValue"] == {"numberValue": 0}
 
 
-def test_older_pending_source_retry_cannot_write_after_later_day(monkeypatch):
+@pytest.mark.parametrize("stock_only", [False, True])
+def test_older_pending_source_retry_cannot_write_after_later_day(monkeypatch, stock_only):
     from unittest.mock import Mock
 
     from based_inventory.pipeline.source_refresh import refresh_sources
@@ -900,6 +935,7 @@ def test_older_pending_source_retry_cannot_write_after_later_day(monkeypatch):
         polar_token="unused",
         target_query="unused",
         target_workbook_id="unused",
+        stock_only=stock_only,
     )
     assert result["status"] == "incomplete"
     assert all(r["status"] == "incomplete" for r in result["sources"].values())
@@ -943,3 +979,52 @@ def test_frozen_target_source_is_reused_without_a_second_mail_pull(monkeypatch):
     collect.assert_not_called()
     assert publish.call_args.args[0] is frozen
     assert result["sources"]["target"]["status"] == "verified"
+
+
+@pytest.mark.parametrize("verified_receipt", [False, True])
+def test_stock_only_reuses_frozen_plans_without_target_or_fresh_source_reads(
+    monkeypatch, verified_receipt
+):
+    from unittest.mock import Mock
+
+    import based_inventory.pipeline.source_refresh as module
+
+    monkeypatch.setenv("PIPELINE_ALLOW_WRITES", "1")
+    store = Mock(unsafe=True)
+    store.load.return_value = Mock(day=date(2026, 11, 16))
+    plan = {"digest": "saved", "receipt": {"status": "verified", "verification": {}}}
+    store.get_plan.return_value = plan
+    store.receipts.return_value = (
+        {name: {"status": "verified", "digest": "saved"} for name in ("amazon", "inventory")}
+        if verified_receipt
+        else {}
+    )
+    for name in (
+        "collect_target",
+        "publish_target",
+        "archive_target_workbook",
+        "collect_amazon",
+        "collect_inventory",
+    ):
+        monkeypatch.setattr(
+            module, name, Mock(side_effect=AssertionError("unexpected source read/write"))
+        )
+    verify, replay = Mock(return_value=True), Mock(return_value=True)
+    monkeypatch.setattr(module, "verify_source_plan", verify)
+    monkeypatch.setattr(module, "replay_source_plan", replay)
+    result = module.refresh_sources(
+        date(2026, 11, 16),
+        store,
+        "v",
+        Mock(),
+        mode="publish",
+        polar_token="",
+        target_query="",
+        target_workbook_id="",
+        stock_only=True,
+    )
+    assert result["status"] == "verified"
+    assert [call.args[1] for call in store.get_plan.call_args_list] == ["amazon", "inventory"]
+    assert [call.args[1] for call in store.record_receipt.call_args_list] == ["amazon", "inventory"]
+    assert (verify.call_count, replay.call_count) == ((2, 0) if verified_receipt else (0, 2))
+    store.plan_once.assert_not_called()

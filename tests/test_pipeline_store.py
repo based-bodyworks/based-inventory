@@ -136,3 +136,12 @@ def test_warehouse_run_is_durable_and_independent_of_slack_sales_run(stores):
     assert second.latest_run("sales", day) is None
     first.finish_run(run, "failed", error_code="warehouse_failed")
     assert second.latest_run("warehouse", day)["status"] == "failed"
+
+
+def test_stock_runs_do_not_count_as_full_tracker_success(stores):
+    first, _ = stores
+    day = verified().day
+    run = first.begin_run("stock", day)
+    first.finish_run(run, "verified")
+    assert first.latest_run("stock", day)["status"] == "verified"
+    assert first.latest_run("trackers", day) is None
