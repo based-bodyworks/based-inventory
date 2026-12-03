@@ -777,6 +777,8 @@ def _fetch_orders_resilient(
 
     try:
         for attempt in range(3):
+            # Each fresh scan reports its own progress; elapsed limits stay shared.
+            last_logged = 0
             try:
                 return client.fetch_orders_window(
                     since_iso=since,
