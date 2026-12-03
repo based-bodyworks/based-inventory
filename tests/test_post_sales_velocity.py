@@ -15,6 +15,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import post_sales_velocity as job
 
 
+def test_missing_target_report_retries_but_ambiguous_report_does_not(setup, monkeypatch):
+    from based_inventory.pipeline.target_refresh import SourceIncomplete, TargetReportNotReady
+
+    source, _ = setup
+    monkeypatch.setattr(job, "_clients", lambda: (None, None, None))
+    waits = []
+    monkeypatch.setattr(job.time, "sleep", waits.append)
+    calls = []
+
+    def collect(*args):
+        calls.append(1)
+        if len(calls) < 3:
+            raise TargetReportNotReady("Target complete dated report missing")
+        return source
+
+    monkeypatch.setattr(job, "collect_sales_day", collect)
+    assert job._collect_with_retries(source.day) == source
+    assert waits == [300, 600]
+    waits.clear()
+
+    def ambiguous(*args):
+        raise SourceIncomplete("multiple matching reports require source review")
+
+    monkeypatch.setattr(job, "collect_sales_day", ambiguous)
+    with pytest.raises(SourceIncomplete):
+        job._collect_with_retries(source.day)
+    assert waits == []
+
+
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(job, "load_dotenv", lambda *a, **k: None)

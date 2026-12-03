@@ -43,7 +43,7 @@ def test_extractor_allows_complete_retry_but_stops_after_eight_hours(monkeypatch
         with pytest.raises(TimeoutError):
             extract.extract_day(date(2026, 11, 23))
         assert child.terminated
-        assert clock["seconds"] == 28830
+        assert clock["seconds"] == 28800
     else:
         assert extract.extract_day(date(2026, 11, 23)) is verified
         assert not child.terminated

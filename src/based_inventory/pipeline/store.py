@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -55,11 +56,17 @@ class Store:
                 self.connection.execute(sql.read_text())
 
     @contextmanager
-    def lock_merchant_pull(self):
-        if not self.connection.execute(
+    def lock_merchant_pull(self, *, wait_seconds=0):
+        if not isinstance(wait_seconds, int) or not 0 <= wait_seconds <= 18000:
+            raise ValueError("Merchant lock wait must be between zero and five hours")
+        deadline = time.monotonic() + wait_seconds
+        while not self.connection.execute(
             "SELECT pg_try_advisory_lock(%s) AS locked", (LOCK_ID,)
         ).fetchone()["locked"]:
-            raise BusyPipelineError("Another cloud sales or tracker run is active")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BusyPipelineError("Another cloud sales or tracker run is active")
+            time.sleep(min(30, remaining))
         try:
             yield
         finally:
