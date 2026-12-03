@@ -887,6 +887,42 @@ def test_fetch_orders_retries_only_when_source_day_changes(monkeypatch) -> None:
     assert waits == [30]
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [OrdersCountChangedError(24084, 24085), OrdersPaginationUnstableError("repeated order")],
+)
+def test_each_complete_retry_logs_its_own_progress_without_resetting_elapsed_budget(
+    monkeypatch, caplog, failure
+):
+    import logging
+
+    elapsed = [0]
+    monkeypatch.setattr(dsv.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(dsv.time, "sleep", lambda _: None)
+    monkeypatch.setattr(dsv, "_set_watchdog", lambda _: None)
+
+    class RetriedClient:
+        calls = 0
+
+        def fetch_orders_window(self, **kwargs):
+            self.calls += 1
+            elapsed[0] += 100
+            kwargs["progress"](1000, 24085)
+            if self.calls == 1:
+                elapsed[0] += 100
+                kwargs["progress"](24000, 24084)
+                raise failure
+            return [{"id": "complete"}]
+
+    with caplog.at_level(logging.INFO, logger="daily_sales_velocity"):
+        dsv._fetch_orders_resilient(RetriedClient(), "2026-12-01", "s", "u", None)
+    messages = [r.getMessage() for r in caplog.records if "fetched 1000/" in r.getMessage()]
+    assert messages == [
+        "2026-12-01: fetched 1000/24085 complete orders in 100s",
+        "2026-12-01: fetched 1000/24085 complete orders in 300s",
+    ]
+
+
 def test_fetch_orders_stops_after_three_changed_day_scans(monkeypatch) -> None:
     waits = []
     monkeypatch.setattr(dsv.time, "sleep", waits.append)
