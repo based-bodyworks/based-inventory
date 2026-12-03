@@ -152,6 +152,21 @@ def _registry() -> BundleRegistry:
     )
 
 
+def test_digital_gift_filter_keeps_raw_order_and_free_physical_item():
+    from copy import deepcopy
+
+    order = _order("2026-03-01T12:00:00", ("BASED-HOLIDAY-GIFT-DIGITAL", 2), ("BB-CC", 1))
+    order["shop_name"] = "basedbodyworks.myshopify.com"
+    original = deepcopy(order)
+    assert dsv.units_ordered_for_day([order], _registry(), "2026-03-01") == {"BB-CC": 1}
+    assert order == original
+    order["shop_name"] = "BASED"
+    assert (
+        dsv.units_ordered_for_day([order], _registry(), "2026-03-01")["BASED-HOLIDAY-GIFT-DIGITAL"]
+        == 2
+    )
+
+
 # --- date helpers -----------------------------------------------------------
 def test_date_range_inclusive() -> None:
     out = dsv.date_range(date(2026, 3, 1), date(2026, 3, 3))
@@ -1168,3 +1183,11 @@ def test_daily_default_uses_source_count_page_budget():
     args = dsv.build_arg_parser().parse_args([])
     assert args.max_pages is None
     assert dsv.build_arg_parser().parse_args(["--max-pages", "7"]).max_pages == 7
+
+
+def test_digital_scope_change_invalidates_old_physical_checkpoint(monkeypatch):
+    import based_inventory.physical_scope as scope
+
+    current = dsv.catalog_fingerprint([], _registry())
+    monkeypatch.setattr(scope, "NONPHYSICAL_SHOPIFY_SKUS", frozenset())
+    assert dsv.catalog_fingerprint([], _registry()) != current

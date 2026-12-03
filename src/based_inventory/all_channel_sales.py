@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
+from based_inventory.physical_scope import NONPHYSICAL_SHOPIFY_SKUS
 from based_inventory.pipeline.cloud_helpers.normalize_afn import base_sku
 from based_inventory.pipeline.cloud_helpers.parse_target_report import normalized
 from based_inventory.pipeline.models import SalesRow, canonical, digest
@@ -42,6 +43,19 @@ METRICS = {
     "TikTok": "tiktokshop_orders.raw.quantity_tiktok",
     "Amazon": "amazonsp_order_items.raw.quantity_ordered",
 }
+
+
+def nonphysical_units(records, channel):
+    return sum(
+        _quantity(row.get("units"))
+        for row in records
+        if channel == "Shopify"
+        and str(row.get("sku") or "").strip() in NONPHYSICAL_SHOPIFY_SKUS
+        and not _marketplace_mirror(str(row.get("sales_channel_name") or ""))
+        and not _promotional_source(str(row.get("sales_channel_name") or ""))
+    )
+
+
 MAX_ROWS = 100_000
 MAX_RAW_BYTES = 64 * 1024 * 1024
 COMPONENTS_PATH = Path(__file__).resolve().parents[2] / "data/set-components.json"
@@ -182,6 +196,24 @@ class SalesDay:
                 raise ValueError("Saved sales source integrity is mismatched or differs from proof")
             if source.get("response_limits", {}) != proof.get("response_limits", {}):
                 raise ValueError("Saved sales source response limits differ from proof")
+            if (
+                "excluded_nonphysical_listing_units" in source
+                or "excluded_nonphysical_listing_units" in proof
+            ):
+                expected = nonphysical_units(proof.get("rows", []), channel)
+                if (
+                    type(source.get("excluded_nonphysical_listing_units")) is not int
+                    or type(proof.get("excluded_nonphysical_listing_units")) is not int
+                    or source.get("excluded_nonphysical_listing_units") != expected
+                    or proof.get("excluded_nonphysical_listing_units") != expected
+                    or proof.get("nonphysical_shopify_skus") != sorted(NONPHYSICAL_SHOPIFY_SKUS)
+                    or any(
+                        row.sku in NONPHYSICAL_SHOPIFY_SKUS
+                        for row in rows
+                        if row.channel == "Shopify"
+                    )
+                ):
+                    raise ValueError("Saved nonphysical exclusion proof does not reconcile")
             for key in ("excluded_mirrored_listing_units", "excluded_promotional_listing_units"):
                 if source.get(key) != proof.get(key):
                     raise ValueError("Saved sales source exclusions differ from proof")
@@ -315,6 +347,8 @@ def normalize_online_rows(records, channel, registry, known_kit_skus, inventory,
             excluded += units
             continue
         if channel == "Shopify" and _promotional_source(str(row.get("sales_channel_name") or "")):
+            continue
+        if channel == "Shopify" and raw_sku in NONPHYSICAL_SHOPIFY_SKUS:
             continue
         candidates = list(dict.fromkeys((raw_sku, base_sku(raw_sku))))
         sku = next(
@@ -616,6 +650,8 @@ def collect_online_source(
             "response_limits": response_limits,
             "excluded_mirrored_listing_units": excluded,
             "excluded_promotional_listing_units": promotional,
+            "excluded_nonphysical_listing_units": nonphysical_units(records, channel),
+            "nonphysical_shopify_skus": sorted(NONPHYSICAL_SHOPIFY_SKUS),
             "promotional_source_labels": sorted(SHOPIFY_PROMOTIONAL_SOURCES)
             if channel == "Shopify"
             else [],
@@ -641,6 +677,7 @@ def collect_online_source(
         "response_limits": response_limits,
         "excluded_mirrored_listing_units": excluded,
         "excluded_promotional_listing_units": promotional,
+        "excluded_nonphysical_listing_units": nonphysical_units(records, channel),
         "source_labels": sorted(
             {str(r.get("sales_channel_name")) for r in records if r.get("sales_channel_name")}
         ),

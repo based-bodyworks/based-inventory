@@ -235,6 +235,26 @@ def units_ordered_for_day(
     function assumes `orders` is already restricted to real sales channels.
     """
     day_orders = [o for o in orders if (o.get("order_date") or "")[:10] == day_str]
+    # Preserve the captured raw orders. Only remove this verified nonphysical
+    # Shopify marker from the physical-demand view, never customer freebies.
+    from based_inventory.physical_scope import is_nonphysical_sale
+
+    day_orders = [
+        {
+            **order,
+            "line_items": {
+                **(order.get("line_items") or {}),
+                "edges": [
+                    edge
+                    for edge in (order.get("line_items") or {}).get("edges", [])
+                    if not is_nonphysical_sale((edge.get("node") or {}).get("sku"), "Shopify")
+                ],
+            },
+        }
+        if order.get("shop_name") == "basedbodyworks.myshopify.com"
+        else order
+        for order in day_orders
+    ]
     demand = aggregate_orders_demand(day_orders, registry, known_kit_skus=known_kit_skus)
     return {sku: sample.units for sku, sample in demand.items() if sample.units}
 
@@ -643,7 +663,10 @@ def catalog_fingerprint(stock: list[WarehouseStock], registry: BundleRegistry) -
         }
         for sku, entry in sorted(registry.by_bundle_sku.items())
     ]
+    from based_inventory.physical_scope import NONPHYSICAL_SHOPIFY_SKUS
+
     definition = {
+        "nonphysical_shopify_skus": sorted(NONPHYSICAL_SHOPIFY_SKUS),
         "bundle_skus": sorted(registry.bundle_skus),
         "effective_bundles": effective_bundles,
         "warehouse_kit_skus": sorted({item.sku for item in stock if item.is_kit}),
