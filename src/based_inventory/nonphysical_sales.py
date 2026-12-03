@@ -1,6 +1,7 @@
 """Narrow, proof-preserving correction of an unsent digital gift capture."""
 
-from datetime import UTC, datetime
+from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
 
 from based_inventory.all_channel_report import build_sales_workbook, render_sales_report
 from based_inventory.all_channel_sales import (
@@ -58,7 +59,12 @@ def reconcile_unsent(storage, day, expected_capture, expected_package, *, apply=
     connection = storage._connection
     if connection is None or storage.read_only:
         raise ValueError("Correction requires writable PostgreSQL")
-    with storage.lock(day), connection.transaction():
+    with ExitStack() as locks:
+        # Any of these report dates can include this source in its seven-day
+        # history. Exclude their collectors/freezers before checking dependents.
+        for offset in range(7):
+            locks.enter_context(storage.lock(day + timedelta(days=offset)))
+        locks.enter_context(connection.transaction())
         archive = SalesReportArchive(storage)
         old = archive.latest_day(day)
         package = archive.latest_package(day)

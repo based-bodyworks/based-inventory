@@ -7,6 +7,12 @@ from tests.test_all_channel_sales import empty_registry, model
 SKU = "BASED-HOLIDAY-GIFT-DIGITAL"
 
 
+def test_nonphysical_counter_matches_trimmed_exact_sku():
+    from based_inventory.all_channel_sales import nonphysical_units
+
+    assert nonphysical_units([{"sku": "  " + SKU + "  ", "units": 3}], "Shopify") == 3
+
+
 def test_only_verified_shopify_digital_placeholder_is_excluded():
     records = [
         {"order_id": "1", "sku": SKU, "units": 2},
@@ -161,3 +167,35 @@ def test_pg_write_failure_rolls_back_audit_source_and_package(pg_archive, monkey
     assert archive.latest_day(old.day) == old
     assert archive.latest_package(old.day) == package
     assert pg_archive._read(f"sales-correction:{old.day}:{old.capture_id}") is None
+
+
+def test_pg_later_report_lock_blocks_correction(pg_archive):
+    from datetime import timedelta
+
+    from based_inventory.nonphysical_sales import reconcile_unsent
+    from based_inventory.velocity_archive import VelocityArchive
+
+    old, package, archive = saved_legacy(pg_archive)
+    with (
+        VelocityArchive(pg_archive.location) as other,
+        other.lock(old.day + timedelta(days=6)),
+        pytest.raises(RuntimeError, match="already running"),
+    ):
+        reconcile_unsent(pg_archive, old.day, old.capture_id, package.version_id, apply=True)
+    assert archive.latest_day(old.day) == old
+    assert archive.latest_package(old.day) == package
+
+
+def test_pg_missing_history_blocks_correction(pg_archive):
+    from datetime import timedelta
+
+    from based_inventory.nonphysical_sales import reconcile_unsent
+
+    old, package, archive = saved_legacy(pg_archive)
+    pg_archive._connection.execute(
+        "DELETE FROM daily_velocity_archive WHERE archive_key=%s",
+        (f"sales-day:{old.day - timedelta(days=6)}",),
+    )
+    with pytest.raises(ValueError, match="missing|Seven"):
+        reconcile_unsent(pg_archive, old.day, old.capture_id, package.version_id, apply=True)
+    assert archive.latest_day(old.day) == old

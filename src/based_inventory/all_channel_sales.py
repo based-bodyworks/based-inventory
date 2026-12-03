@@ -53,7 +53,7 @@ def nonphysical_units(records, channel):
         _quantity(row.get("units"))
         for row in records
         if channel == "Shopify"
-        and row.get("sku") in NONPHYSICAL_SHOPIFY_SKUS
+        and str(row.get("sku") or "").strip() in NONPHYSICAL_SHOPIFY_SKUS
         and not _marketplace_mirror(str(row.get("sales_channel_name") or ""))
         and not _promotional_source(str(row.get("sales_channel_name") or ""))
     )
@@ -205,7 +205,9 @@ class SalesDay:
             ):
                 expected = nonphysical_units(proof.get("rows", []), channel)
                 if (
-                    source.get("excluded_nonphysical_listing_units") != expected
+                    type(source.get("excluded_nonphysical_listing_units")) is not int
+                    or type(proof.get("excluded_nonphysical_listing_units")) is not int
+                    or source.get("excluded_nonphysical_listing_units") != expected
                     or proof.get("excluded_nonphysical_listing_units") != expected
                     or proof.get("nonphysical_shopify_skus") != sorted(NONPHYSICAL_SHOPIFY_SKUS)
                     or any(
