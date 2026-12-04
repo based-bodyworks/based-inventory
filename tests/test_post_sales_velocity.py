@@ -104,6 +104,39 @@ def test_first_complete_send_is_frozen_and_a_retry_does_not_recollect_or_duplica
     assert server.titles == [f"BASED Daily SKU Sales Velocity | {source.day}"]
 
 
+def test_a_reconciled_original_is_verifiable_but_cannot_upload_to_a_new_channel(
+    setup, tmp_path, monkeypatch
+):
+    from based_inventory.nonphysical_sales import correct_digital_gift
+    from tests.test_nonphysical_sales import legacy_capture
+
+    original = legacy_capture()
+    corrected = correct_digital_gift(original)
+    location = tmp_path / "archive"
+    server = SlackServer()
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "test-token")
+    monkeypatch.setattr(
+        job, "SlackReport", lambda token, channel: SlackReport(token, channel, session=server)
+    )
+    with VelocityArchive(location) as storage:
+        job.SalesReportArchive(storage).save_day(original)
+    args = ["--day", str(original.day), "--history", str(location)]
+    assert job.main([*args, "--channel", "C_TEST"]) == 0
+    with VelocityArchive(location) as storage:
+        storage._write(
+            f"sales-correction:{original.day}:{original.capture_id}",
+            {"original_source": {"capture_id": original.capture_id, "payload": original.payload()}},
+        )
+        storage._write(
+            f"sales-day:{original.day}",
+            {"capture_id": corrected.capture_id, "payload": corrected.payload()},
+        )
+    assert job.main([*args, "--channel", "C_TEST"]) == 0
+    assert job.main([*args, "--channel", "C_OTHER"]) == 1
+    assert server.reservations == 1
+    assert len(server.comments) == 1
+
+
 def test_partial_source_data_never_posts_a_false_all_channel_total(setup, tmp_path, monkeypatch):
     source, _ = setup
     from based_inventory.pipeline.target_refresh import SourceIncomplete

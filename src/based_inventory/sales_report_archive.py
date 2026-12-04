@@ -181,14 +181,18 @@ class SalesReportArchive:
         self._verify_sources(package)
         return package
 
+    def require_current_sources(self, package: SalesReportPackage):
+        """Reject new delivery or freezing from audited superseded sources."""
+        for key, identity in package.history_ids.items():
+            current = self.latest_day(date.fromisoformat(key))
+            if current is None or current.capture_id != identity:
+                raise ValueError("Sales report does not use current source captures")
+
     def save_package(self, package: SalesReportPackage):
         existing = self.latest_package(package.day)
         if existing is not None and existing.version_id == package.version_id:
             return existing
-        for key, identity in package.history_ids.items():
-            current = self.latest_day(date.fromisoformat(key))
-            if current is None or current.capture_id != identity:
-                raise ValueError("New sales report does not use current source captures")
+        self.require_current_sources(package)
         self.storage._write(
             f"sales-package:{package.day}",
             {"version_id": package.version_id, "payload": package.payload()},
