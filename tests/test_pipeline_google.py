@@ -22,6 +22,26 @@ def test_token_refresh_and_429_retry_do_not_log_provider_secrets():
     assert session.request.call_count == 2
 
 
+def test_tracked_google_write_records_attempts_and_does_not_retry_an_ambiguous_response():
+    session = Mock()
+    session.post.return_value = response(200, {"access_token": "synthetic"})
+    attempts = []
+
+    def write(*args, **kwargs):
+        assert len(attempts) == session.request.call_count
+        return response(429 if len(attempts) == 1 else 504, {})
+
+    session.request.side_effect = write
+    api = GoogleAPI("id", "secret", "refresh", session=session, sleep=Mock())
+    with pytest.raises(GoogleAPIError, match="HTTP 504"):
+        api.request(
+            "POST",
+            "https://sheets.googleapis.com/v4/spreadsheets/test:batchUpdate",
+            before_send=lambda: attempts.append("saved"),
+        )
+    assert attempts == ["saved", "saved"]
+
+
 def test_protected_files_and_canonical_formula_cells_cannot_be_written():
     api = GoogleAPI("id", "secret", "refresh", session=Mock())
     with pytest.raises(ValueError, match="write allowlist"):

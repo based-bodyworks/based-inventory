@@ -74,7 +74,7 @@ class GoogleAPI:
         except (requests.RequestException, ValueError):
             raise GoogleAPIError("Google OAuth refresh unavailable") from None
 
-    def request(self, method, url, **kwargs):
+    def request(self, method, url, *, before_send=None, **kwargs):
         if not url.startswith(
             (
                 "https://sheets.googleapis.com/",
@@ -96,6 +96,8 @@ class GoogleAPI:
                 if delay > 0:
                     self.sleep(delay)
                 self._next_sheet_request = self.clock() + 1.1
+            if before_send is not None:
+                before_send()
             try:
                 response = self.session.request(
                     method,
@@ -116,7 +118,8 @@ class GoogleAPI:
                 # Seven bounded attempts span a full minute's quota reset.
                 self.sleep(min(2**attempt, 32) + self.jitter())
                 continue
-            if response.status_code in {500, 502, 503, 504} and attempt < 4:
+            # Owned tracker writes reconcile ambiguous responses with a readback.
+            if before_send is None and response.status_code in {500, 502, 503, 504} and attempt < 4:
                 self.sleep(min(2**attempt, 16))
                 continue
             if not 200 <= response.status_code < 300:
@@ -160,7 +163,7 @@ class GoogleAPI:
             },
         )
 
-    def batch(self, spreadsheet, requests_):
+    def batch(self, spreadsheet, requests_, *, before_send=None):
         if spreadsheet not in WRITE_TABS:
             raise ValueError("Spreadsheet is outside the write allowlist")
         for request in requests_:
@@ -196,10 +199,12 @@ class GoogleAPI:
         if not requests_:
             return {}
         self._preflight_values(spreadsheet, requests_)
+        send_options = {"before_send": before_send} if before_send is not None else {}
         return self.json(
             "POST",
             f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet}:batchUpdate",
             json={"requests": requests_},
+            **send_options,
         )
 
     def _preflight_values(self, spreadsheet, requests_):
@@ -312,11 +317,12 @@ class GoogleAPI:
             return None
         return self.values(spreadsheet, f"'{title}'!A1:J{MAX_ROWS}")
 
-    def platform_write(self, spreadsheet, tab_id, title, rows):
+    def platform_write(self, spreadsheet, tab_id, title, rows, *, before_send=None):
         from .platform_trackers import MAX_COLUMNS, MAX_ROWS
 
         if not rows or len(rows) > MAX_ROWS or any(len(row) > MAX_COLUMNS for row in rows):
             raise ValueError("Platform sales view exceeds safe bounds")
+        send_options = {"before_send": before_send} if before_send is not None else {}
         if self._platform_properties(spreadsheet, tab_id, title) is None:
             # Only these six new tabs may be created; owner sheets cannot be renamed or resized.
             self.json(
@@ -392,6 +398,7 @@ class GoogleAPI:
                         },
                     ]
                 },
+                **send_options,
             )
             if self.platform_read(spreadsheet, tab_id, title) not in ([], None):
                 raise ValueError("New platform sales tab contains unexpected values")
@@ -426,4 +433,5 @@ class GoogleAPI:
                     }
                 }
             ],
+            **send_options,
         )

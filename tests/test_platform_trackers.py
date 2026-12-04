@@ -15,14 +15,16 @@ from based_inventory.sales_report_archive import SalesReportPackage
 from based_inventory.velocity_archive import VelocityArchive
 
 
-def package(day=date(2026, 11, 18)):
+def package(day=date(2026, 11, 18), *, units=42, average="n/a"):
     book = openpyxl.Workbook()
     book.remove(book.active)
     for title in ("SKU Velocity", "Sources", "Methods"):
         sheet = book.create_sheet(title)
         sheet.append(["Meaning", "Units"])
-        sheet.append(["Amazon includes FBA", 42])
-        sheet.append(["Missing history average", "n/a"])
+        sheet.append(["Amazon includes FBA", units])
+        sheet.append(
+            ["Seven-day average" if average != "n/a" else "Missing history average", average]
+        )
     buffer = io.BytesIO()
     book.save(buffer)
     return SalesReportPackage(
@@ -42,11 +44,29 @@ class Google:
             raise ValueError("Unexpected tab identity")
         return current[1] if current else None
 
-    def platform_write(self, file, tab_id, title, rows):
+    def platform_write(self, file, tab_id, title, rows, *, before_send=None):
+        if before_send:
+            before_send()
         self.tabs[file, tab_id] = (title, rows)
         self.writes.append((file, tab_id))
         if self.fail_after == len(self.writes):
             raise RuntimeError("Lost response after provider accepted write")
+
+
+@pytest.fixture(autouse=True)
+def tracker_clock(monkeypatch):
+    from based_inventory.pipeline import platform_trackers
+
+    class Clock:
+        now = 1000
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    clock = Clock()
+    monkeypatch.setattr(platform_trackers, "time", lambda: clock.now, raising=False)
+    monkeypatch.setattr(platform_trackers, "sleep", clock.sleep, raising=False)
+    return clock
 
 
 def test_views_copy_exact_workbook_cells_and_bind_package_identity():
@@ -188,6 +208,291 @@ def test_readonly_archive_does_not_migrate_or_allow_writes(tmp_path, monkeypatch
         assert connect.call_args.kwargs["options"] == "-c default_transaction_read_only=on"
         with pytest.raises(PermissionError):
             storage._write("test", {})
+
+
+@pytest.fixture
+def staged_tracker_correction(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from based_inventory.all_channel_sales import SalesDay, decode_source_proof, encode_proof
+    from based_inventory.nonphysical_sales import correct_digital_gift
+    from based_inventory.sales_report_archive import SalesReportArchive
+    from tests.test_all_channel_sales import model
+    from tests.test_nonphysical_sales import legacy_capture
+
+    current_day = date(2026, 12, 3)
+    old_payload = legacy_capture(current_day).payload()
+    target = old_payload["sources"]["Target"]
+    proof = decode_source_proof(target)
+    proof["parsed"].update(safe_to_write=True, unmapped_products=[])
+    target["raw_proof_gzip"], target["raw_sha256"] = encode_proof(proof)
+    old = SalesDay.from_payload(old_payload)
+    corrected = correct_digital_gift(old)
+    with VelocityArchive(tmp_path) as storage:
+        archive = SalesReportArchive(storage)
+        archive.save_day(old)
+        for offset in range(1, 7):
+            archive.save_day(model(day=current_day - timedelta(days=offset)))
+        original = archive.save_package(
+            replace(
+                package(current_day),
+                capture_id=old.capture_id,
+                history_ids={
+                    str(day): row.capture_id for day, row in archive.window(current_day).items()
+                },
+            )
+        )
+        archive.delivery_store(original, "C_TEST").record_receipt(
+            original.version_id, "slack", digest(original.report), "F_ORIGINAL"
+        )
+        staged = replace(
+            package(current_day, units=39, average=8.25),
+            capture_id=corrected.capture_id,
+            history_ids=dict(original.history_ids) | {str(current_day): corrected.capture_id},
+        )
+        storage._write(
+            f"sales-correction:{current_day}:{old.capture_id}",
+            {
+                "original_source": {"capture_id": old.capture_id, "payload": old.payload()},
+                "original_package": {
+                    "version_id": original.version_id,
+                    "payload": original.payload(),
+                },
+                "replacement_capture": corrected.capture_id,
+                "replacement_package": staged.version_id,
+                "staged_package": {"version_id": staged.version_id, "payload": staged.payload()},
+                "deliveries": {
+                    "C_TEST": {
+                        "digest": digest(original.report),
+                        "status": "verified",
+                        "provider_id": "F_ORIGINAL",
+                    }
+                },
+            },
+        )
+        storage._write(
+            f"sales-day:{current_day}",
+            {"capture_id": corrected.capture_id, "payload": corrected.payload()},
+        )
+
+    class Slack:
+        channel = "C_TEST"
+
+        def verify(self, file_id, saved):
+            assert file_id == "F_ORIGINAL" and saved == original
+
+    monkeypatch.setenv("PIPELINE_ALLOW_WRITES", "1")
+    return original, staged, Slack(), Google()
+
+
+def test_exact_audited_correction_updates_both_trackers_and_keeps_original(
+    tmp_path, staged_tracker_correction
+):
+    from based_inventory.pipeline.platform_trackers import check_or_publish
+    from based_inventory.sales_report_archive import SalesReportArchive
+
+    original, staged, slack, google = staged_tracker_correction
+    assert (
+        check_or_publish(tmp_path, original.day, google, slack, publish=True) == original.version_id
+    )
+    assert len(google.writes) == 6
+    with pytest.raises(ValueError, match="audited correction"):
+        check_or_publish(
+            tmp_path, original.day, google, slack, publish=True, correction_version="0" * 64
+        )
+    assert len(google.writes) == 6
+    assert (
+        check_or_publish(
+            tmp_path,
+            original.day,
+            google,
+            slack,
+            publish=True,
+            correction_version=staged.version_id,
+        )
+        == staged.version_id
+    )
+    assert len(google.writes) == 12
+    for _, rows in google.tabs.values():
+        assert rows[0] == ["BASED corrected daily sales report"]
+        assert "The original Slack workbook is preserved" in rows[3][1]
+        assert rows[6] == ["Amazon includes FBA", 39]
+        assert rows[7] == ["Seven-day average", 8.25]
+    assert check_or_publish(tmp_path, original.day, google, slack) == staged.version_id
+    assert (
+        check_or_publish(tmp_path, original.day, google, slack, publish=True) == staged.version_id
+    )
+    assert len(google.writes) == 12
+    with VelocityArchive(tmp_path, read_only=True) as storage:
+        archive = SalesReportArchive(storage)
+        assert archive.latest_package(original.day) == original
+        assert (
+            archive.delivery_store(original, "C_TEST").receipts(original.version_id)["slack"][
+                "provider_id"
+            ]
+            == "F_ORIGINAL"
+        )
+
+
+def test_interrupted_correction_reuses_saved_intent_and_older_correction_cannot_replace_newer(
+    tmp_path, staged_tracker_correction
+):
+    from datetime import timedelta
+
+    from based_inventory.pipeline.platform_trackers import check_or_publish
+
+    original, staged, slack, google = staged_tracker_correction
+    check_or_publish(tmp_path, original.day, google, slack, publish=True)
+    google.fail_after = 8
+    with pytest.raises(RuntimeError, match="Lost response"):
+        check_or_publish(
+            tmp_path,
+            original.day,
+            google,
+            slack,
+            publish=True,
+            correction_version=staged.version_id,
+        )
+    with pytest.raises(ValueError, match="version"):
+        check_or_publish(tmp_path, original.day, google, slack)
+    google.fail_after = None
+    assert (
+        check_or_publish(tmp_path, original.day, google, slack, publish=True) == staged.version_id
+    )
+    assert len(google.writes) == 12
+    with VelocityArchive(tmp_path) as storage:
+        publish_views(storage, package(original.day + timedelta(days=1)), google)
+    with pytest.raises(ValueError, match="later report"):
+        check_or_publish(
+            tmp_path,
+            original.day,
+            google,
+            slack,
+            publish=True,
+            correction_version=staged.version_id,
+        )
+    assert len(google.writes) == 18
+
+
+def test_regular_run_selects_corrected_version_after_lock(
+    tmp_path, staged_tracker_correction, monkeypatch
+):
+    from contextlib import contextmanager
+
+    from based_inventory.pipeline.platform_trackers import LOCK_DAY, check_or_publish
+
+    original, staged, slack, google = staged_tracker_correction
+    check_or_publish(tmp_path, original.day, google, slack, publish=True)
+    original_lock = VelocityArchive.lock
+    overlap = True
+
+    @contextmanager
+    def correction_publishes_first(storage, day):
+        nonlocal overlap
+        if day == LOCK_DAY and overlap:
+            overlap = False
+            check_or_publish(
+                tmp_path,
+                original.day,
+                google,
+                slack,
+                publish=True,
+                correction_version=staged.version_id,
+            )
+        with original_lock(storage, day):
+            yield
+
+    monkeypatch.setattr(VelocityArchive, "lock", correction_publishes_first)
+    assert (
+        check_or_publish(tmp_path, original.day, google, slack, publish=True) == staged.version_id
+    )
+    assert len(google.writes) == 12
+
+
+def test_next_date_reconciles_pending_correction_without_accepting_owner_edits(
+    tmp_path, staged_tracker_correction
+):
+    from datetime import timedelta
+
+    from based_inventory.pipeline.platform_trackers import check_or_publish
+
+    original, staged, slack, google = staged_tracker_correction
+    check_or_publish(tmp_path, original.day, google, slack, publish=True)
+    google.fail_after = 8
+    with pytest.raises(RuntimeError, match="Lost response"):
+        check_or_publish(
+            tmp_path,
+            original.day,
+            google,
+            slack,
+            publish=True,
+            correction_version=staged.version_id,
+        )
+
+    next_report = package(original.day + timedelta(days=1))
+    with VelocityArchive(tmp_path) as storage:
+        file, tab_id, title, _ = TABS[1]
+        saved = google.tabs[file, tab_id]
+        google.tabs[file, tab_id] = (title, [["Unapproved edit"]])
+        with pytest.raises(ValueError, match="outside"):
+            publish_views(storage, next_report, google)
+        assert len(google.writes) == 8
+        google.tabs[file, tab_id] = saved
+        # Lose the response before the next report reaches the pending corrected tab.
+        google.fail_after = 9
+        with pytest.raises(RuntimeError, match="Lost response"):
+            publish_views(storage, next_report, google)
+        google.fail_after = None
+        publish_views(storage, next_report, google)
+        verify_views(storage, next_report, google)
+    assert len(google.writes) == 14
+
+
+def test_newer_report_waits_for_delayed_google_write(
+    tmp_path, staged_tracker_correction, monkeypatch, tracker_clock
+):
+    from datetime import timedelta
+
+    from based_inventory.pipeline import platform_trackers
+
+    original, staged, slack, google = staged_tracker_correction
+    platform_trackers.check_or_publish(tmp_path, original.day, google, slack, publish=True)
+    real_write = google.platform_write
+    delayed = []
+
+    def time_out(file, tab_id, title, rows, *, before_send=None):
+        if before_send:
+            before_send()
+        delayed.append((file, tab_id, title, rows))
+        raise RuntimeError("Response timed out before write finished")
+
+    monkeypatch.setattr(google, "platform_write", time_out)
+    with pytest.raises(RuntimeError, match="timed out"):
+        platform_trackers.check_or_publish(
+            tmp_path,
+            original.day,
+            google,
+            slack,
+            publish=True,
+            correction_version=staged.version_id,
+        )
+    assert len(google.writes) == 6
+    monkeypatch.setattr(google, "platform_write", real_write)
+
+    def finish_during_wait(seconds):
+        assert seconds >= 180
+        assert len(google.writes) == 6
+        real_write(*delayed.pop())
+        tracker_clock.sleep(seconds)
+
+    monkeypatch.setattr(platform_trackers, "sleep", finish_during_wait)
+    next_report = package(original.day + timedelta(days=1))
+    with VelocityArchive(tmp_path) as storage:
+        publish_views(storage, next_report, google)
+        verify_views(storage, next_report, google)
+    assert not delayed
+    assert len(google.writes) == 13
 
 
 def test_complete_view_cycle_with_production_adapter_respects_google_quota(tmp_path):

@@ -182,6 +182,7 @@ def main(argv=None) -> int:
             "warehouse",
             "trackers",
             "operations",
+            "tracker-correction",
             "monitor",
             "operations-monitor",
             "compare",
@@ -193,11 +194,48 @@ def main(argv=None) -> int:
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--at-local-time", metavar="HH:MM")
     args = parser.parse_args(argv)
+    if args.command == "tracker-correction":
+        if not args.day or not args.version_id:
+            parser.error("tracker-correction requires --day and --version")
+        if args.fresh or args.at_local_time:
+            parser.error("tracker-correction does not accept collection or schedule options")
     now = datetime.now(UTC)
     stage = "configuration"
     try:
         if args.at_local_time and not local_time_matches(now, args.at_local_time):
             print(json.dumps({"status": "skipped", "reason": "outside_local_schedule"}))
+            return 0
+        if args.command == "tracker-correction":
+            from .platform_trackers import check_or_publish
+
+            require_writes()
+            google = GoogleAPI(
+                os.environ["GOOGLE_CLIENT_ID"],
+                os.environ["GOOGLE_CLIENT_SECRET"],
+                os.environ["GOOGLE_REFRESH_TOKEN"],
+            )
+            slack = SlackReport(
+                os.environ["SLACK_BOT_TOKEN"], os.environ["SLACK_REPORT_CHANNEL_ID"]
+            )
+            stage = "native_tracker_correction"
+            report_version = check_or_publish(
+                os.environ["DATABASE_URL"],
+                args.day,
+                google,
+                slack,
+                publish=True,
+                correction_version=args.version_id,
+            )
+            print(
+                json.dumps(
+                    {
+                        "status": "verified",
+                        "day": args.day.isoformat(),
+                        "report_version_id": report_version,
+                    },
+                    sort_keys=True,
+                )
+            )
             return 0
         if args.command in {"sales", "warehouse", "trackers", "operations", "migrate"}:
             require_writes()
