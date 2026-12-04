@@ -357,6 +357,80 @@ def test_interrupted_correction_reuses_saved_intent_and_older_correction_cannot_
     assert len(google.writes) == 18
 
 
+def test_regular_run_selects_corrected_version_after_lock(
+    tmp_path, staged_tracker_correction, monkeypatch
+):
+    from contextlib import contextmanager
+
+    from based_inventory.pipeline.platform_trackers import LOCK_DAY, check_or_publish
+
+    original, staged, slack, google = staged_tracker_correction
+    check_or_publish(tmp_path, original.day, google, slack, publish=True)
+    original_lock = VelocityArchive.lock
+    overlap = True
+
+    @contextmanager
+    def correction_publishes_first(storage, day):
+        nonlocal overlap
+        if day == LOCK_DAY and overlap:
+            overlap = False
+            check_or_publish(
+                tmp_path,
+                original.day,
+                google,
+                slack,
+                publish=True,
+                correction_version=staged.version_id,
+            )
+        with original_lock(storage, day):
+            yield
+
+    monkeypatch.setattr(VelocityArchive, "lock", correction_publishes_first)
+    assert (
+        check_or_publish(tmp_path, original.day, google, slack, publish=True) == staged.version_id
+    )
+    assert len(google.writes) == 12
+
+
+def test_next_date_reconciles_pending_correction_without_accepting_owner_edits(
+    tmp_path, staged_tracker_correction
+):
+    from datetime import timedelta
+
+    from based_inventory.pipeline.platform_trackers import check_or_publish
+
+    original, staged, slack, google = staged_tracker_correction
+    check_or_publish(tmp_path, original.day, google, slack, publish=True)
+    google.fail_after = 8
+    with pytest.raises(RuntimeError, match="Lost response"):
+        check_or_publish(
+            tmp_path,
+            original.day,
+            google,
+            slack,
+            publish=True,
+            correction_version=staged.version_id,
+        )
+
+    next_report = package(original.day + timedelta(days=1))
+    with VelocityArchive(tmp_path) as storage:
+        file, tab_id, title, _ = TABS[1]
+        saved = google.tabs[file, tab_id]
+        google.tabs[file, tab_id] = (title, [["Unapproved edit"]])
+        with pytest.raises(ValueError, match="outside"):
+            publish_views(storage, next_report, google)
+        assert len(google.writes) == 8
+        google.tabs[file, tab_id] = saved
+        # Lose the response before the next report reaches the pending corrected tab.
+        google.fail_after = 9
+        with pytest.raises(RuntimeError, match="Lost response"):
+            publish_views(storage, next_report, google)
+        google.fail_after = None
+        publish_views(storage, next_report, google)
+        verify_views(storage, next_report, google)
+    assert len(google.writes) == 14
+
+
 def test_complete_view_cycle_with_production_adapter_respects_google_quota(tmp_path):
     from datetime import timedelta
     from urllib.parse import unquote

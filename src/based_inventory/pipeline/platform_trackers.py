@@ -94,8 +94,12 @@ def build_views(package, *, corrected=False):
         book.close()
 
 
+def _plan_key(day, version_id):
+    return f"platform-tracker-plan:{day}:{version_id}"
+
+
 def _plan(storage, package, supersedes):
-    key = f"platform-tracker-plan:{package.day}:{package.version_id}"
+    key = _plan_key(package.day, package.version_id)
     candidate = {
         "day": str(package.day),
         "version_id": package.version_id,
@@ -109,13 +113,16 @@ def _plan(storage, package, supersedes):
     return key, candidate
 
 
-def publish_views(storage, package, google, *, supersedes=None):
+def publish_views(storage, package, google, *, slack_channel=None, correction_version=None):
     """Reconcile partial writes under one cross-date lock without hiding edits."""
     with storage.lock(LOCK_DAY):
-        key, plan = _plan(storage, package, supersedes)
         cursor = storage._read(CURSOR)
         if cursor and date.fromisoformat(cursor["day"]) > package.day:
             raise ValueError("A later report owns the platform tracker views")
+        package, supersedes = _select_package(
+            storage, package, cursor, slack_channel, correction_version
+        )
+        key, plan = _plan(storage, package, supersedes)
         same_day = cursor is not None and cursor["day"] == str(package.day)
         if supersedes is not None:
             original_verified = (
@@ -137,7 +144,18 @@ def publish_views(storage, package, google, *, supersedes=None):
             cursor["version_id"] != package.version_id or cursor.get("supersedes") is not None
         ):
             raise ValueError("A different report already owns this tracker date")
-        previous = dict((cursor or {}).get("destinations", {}))
+        previous = (cursor or {}).get("destinations", {})
+        pending_views = {}
+        if cursor and cursor["status"] == "pending" and not same_day:
+            pending_plan = storage._read(_plan_key(cursor["day"], cursor["version_id"]))
+            if (
+                pending_plan is None
+                or pending_plan["day"] != cursor["day"]
+                or pending_plan["version_id"] != cursor["version_id"]
+                or pending_plan.get("supersedes") != cursor.get("supersedes")
+            ):
+                raise ValueError("Pending platform tracker plan is missing or differs")
+            pending_views = pending_plan["views"]
         current = {}
         # Read every destination before creating a tab or changing any value.
         for file, tab_id, title, source in TABS:
@@ -146,10 +164,14 @@ def publish_views(storage, package, google, *, supersedes=None):
             wanted = plan["views"][source]
             actual_hash = _digest(actual or [])
             prior_hash = previous.get(identity)
+            known_hashes = {_digest(wanted), prior_hash}
+            if source in pending_views:
+                # A prior write may have landed before its response was lost.
+                known_hashes.add(_digest(pending_views[source]))
             if actual is None:
                 if prior_hash and prior_hash != _digest([]):
                     raise ValueError("A previously verified platform tab is missing")
-            elif actual_hash not in {_digest(wanted), prior_hash}:
+            elif actual_hash not in known_hashes:
                 raise ValueError("Platform sales changed outside the saved publication plan")
             current[identity] = actual_hash
         storage._write(key, plan, once=True)
@@ -160,12 +182,10 @@ def publish_views(storage, package, google, *, supersedes=None):
             "day": str(package.day),
             "version_id": package.version_id,
             "status": "pending",
-            "destinations": previous,
+            "destinations": current.copy(),
         }
         if supersedes is not None:
             state["supersedes"] = supersedes
-        for identity, actual_hash in current.items():
-            state["destinations"].setdefault(identity, actual_hash)
         storage._write(CURSOR, state)
         for file, tab_id, title, source in TABS:
             identity = f"{file}:{tab_id}"
@@ -184,6 +204,7 @@ def publish_views(storage, package, google, *, supersedes=None):
         state["status"] = "verified"
         storage._write(CURSOR, state)
         verify_views(storage, package, google, supersedes=supersedes)
+        return package.version_id
 
 
 def verify_views(storage, package, google, *, supersedes=None):
@@ -279,6 +300,22 @@ def _audited_correction(storage, original, channel, version_id):
     return package
 
 
+def _select_package(storage, original, cursor, channel, correction_version):
+    if (
+        correction_version is None
+        and cursor
+        and cursor["day"] == str(original.day)
+        and cursor.get("supersedes") == original.version_id
+    ):
+        correction_version = cursor["version_id"]
+    if correction_version is None:
+        return original, None
+    return (
+        _audited_correction(storage, original, channel, correction_version),
+        original.version_id,
+    )
+
+
 def check_or_publish(location, day, google, slack, *, publish=False, correction_version=None):
     """Join the frozen native report and its views, without collecting or sending."""
     from based_inventory.velocity_archive import VelocityArchive
@@ -291,19 +328,16 @@ def check_or_publish(location, day, google, slack, *, publish=False, correction_
         raise ValueError("Selecting a new tracker correction requires publishing")
     with VelocityArchive(location, read_only=not publish) as storage:
         package, _ = report_inputs(storage, day, slack)
-        cursor = storage._read(CURSOR) or {}
-        if (
-            correction_version is None
-            and cursor.get("day") == str(day)
-            and cursor.get("supersedes") == package.version_id
-        ):
-            correction_version = cursor["version_id"]
-        supersedes = None
-        if correction_version is not None:
-            supersedes = package.version_id
-            package = _audited_correction(storage, package, slack.channel, correction_version)
         if publish:
-            publish_views(storage, package, google, supersedes=supersedes)
-        else:
-            verify_views(storage, package, google, supersedes=supersedes)
+            return publish_views(
+                storage,
+                package,
+                google,
+                slack_channel=slack.channel,
+                correction_version=correction_version,
+            )
+        package, supersedes = _select_package(
+            storage, package, storage._read(CURSOR), slack.channel, correction_version=None
+        )
+        verify_views(storage, package, google, supersedes=supersedes)
         return package.version_id
