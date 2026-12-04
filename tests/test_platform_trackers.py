@@ -44,11 +44,29 @@ class Google:
             raise ValueError("Unexpected tab identity")
         return current[1] if current else None
 
-    def platform_write(self, file, tab_id, title, rows):
+    def platform_write(self, file, tab_id, title, rows, *, before_send=None):
+        if before_send:
+            before_send()
         self.tabs[file, tab_id] = (title, rows)
         self.writes.append((file, tab_id))
         if self.fail_after == len(self.writes):
             raise RuntimeError("Lost response after provider accepted write")
+
+
+@pytest.fixture(autouse=True)
+def tracker_clock(monkeypatch):
+    from based_inventory.pipeline import platform_trackers
+
+    class Clock:
+        now = 1000
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    clock = Clock()
+    monkeypatch.setattr(platform_trackers, "time", lambda: clock.now, raising=False)
+    monkeypatch.setattr(platform_trackers, "sleep", clock.sleep, raising=False)
+    return clock
 
 
 def test_views_copy_exact_workbook_cells_and_bind_package_identity():
@@ -429,6 +447,52 @@ def test_next_date_reconciles_pending_correction_without_accepting_owner_edits(
         publish_views(storage, next_report, google)
         verify_views(storage, next_report, google)
     assert len(google.writes) == 14
+
+
+def test_newer_report_waits_for_delayed_google_write(
+    tmp_path, staged_tracker_correction, monkeypatch, tracker_clock
+):
+    from datetime import timedelta
+
+    from based_inventory.pipeline import platform_trackers
+
+    original, staged, slack, google = staged_tracker_correction
+    platform_trackers.check_or_publish(tmp_path, original.day, google, slack, publish=True)
+    real_write = google.platform_write
+    delayed = []
+
+    def time_out(file, tab_id, title, rows, *, before_send=None):
+        if before_send:
+            before_send()
+        delayed.append((file, tab_id, title, rows))
+        raise RuntimeError("Response timed out before write finished")
+
+    monkeypatch.setattr(google, "platform_write", time_out)
+    with pytest.raises(RuntimeError, match="timed out"):
+        platform_trackers.check_or_publish(
+            tmp_path,
+            original.day,
+            google,
+            slack,
+            publish=True,
+            correction_version=staged.version_id,
+        )
+    assert len(google.writes) == 6
+    monkeypatch.setattr(google, "platform_write", real_write)
+
+    def finish_during_wait(seconds):
+        assert seconds >= 180
+        assert len(google.writes) == 6
+        real_write(*delayed.pop())
+        tracker_clock.sleep(seconds)
+
+    monkeypatch.setattr(platform_trackers, "sleep", finish_during_wait)
+    next_report = package(original.day + timedelta(days=1))
+    with VelocityArchive(tmp_path) as storage:
+        publish_views(storage, next_report, google)
+        verify_views(storage, next_report, google)
+    assert not delayed
+    assert len(google.writes) == 13
 
 
 def test_complete_view_cycle_with_production_adapter_respects_google_quota(tmp_path):

@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import math
 from datetime import date
+from time import sleep, time
 
 import openpyxl
 
@@ -31,6 +32,9 @@ CURSOR = "platform-tracker-current"
 LOCK_DAY = date(1970, 1, 2)
 MAX_ROWS = 5000
 MAX_COLUMNS = 10
+# Sheets documents up to 180 seconds to process a request. Allow another
+# minute for transit if the client times out or the process is interrupted.
+WRITE_SETTLE_SECONDS = 240
 
 
 def _normalize(rows):
@@ -144,6 +148,9 @@ def publish_views(storage, package, google, *, slack_channel=None, correction_ve
             cursor["version_id"] != package.version_id or cursor.get("supersedes") is not None
         ):
             raise ValueError("A different report already owns this tracker date")
+        remaining = (cursor or {}).get("unresolved_write_until", 0) - time()
+        if remaining > 0:
+            sleep(remaining)
         previous = (cursor or {}).get("destinations", {})
         pending_views = {}
         if cursor and cursor["status"] == "pending" and not same_day:
@@ -187,6 +194,11 @@ def publish_views(storage, package, google, *, slack_channel=None, correction_ve
         if supersedes is not None:
             state["supersedes"] = supersedes
         storage._write(CURSOR, state)
+
+        def record_write_attempt():
+            state["unresolved_write_until"] = time() + WRITE_SETTLE_SECONDS
+            storage._write(CURSOR, state)
+
         for file, tab_id, title, source in TABS:
             identity = f"{file}:{tab_id}"
             wanted = plan["views"][source]
@@ -195,10 +207,11 @@ def publish_views(storage, package, google, *, slack_channel=None, correction_ve
                 before = google.platform_read(file, tab_id, title)
                 if _digest(before or []) != current[identity]:
                     raise ValueError("Platform sales changed outside the saved publication plan")
-                google.platform_write(file, tab_id, title, wanted)
+                google.platform_write(file, tab_id, title, wanted, before_send=record_write_attempt)
             actual = google.platform_read(file, tab_id, title)
             if actual is None or _digest(actual) != expected_hash:
                 raise ValueError("Native platform tracker readback differs from frozen report")
+            state.pop("unresolved_write_until", None)
             state["destinations"][identity] = expected_hash
             storage._write(CURSOR, state)
         state["status"] = "verified"
