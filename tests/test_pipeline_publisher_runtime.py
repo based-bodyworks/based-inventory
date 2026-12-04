@@ -87,3 +87,82 @@ def test_external_history_edit_blocks_stale_plan_before_any_write():
     with pytest.raises(ValueError, match="changed outside"):
         publisher.publish(version, "source")
     api.batch.assert_not_called()
+
+
+def test_saved_digital_marker_is_not_expected_in_canonical_physical_view():
+    from dataclasses import replace
+
+    from based_inventory.pipeline.merchant_publish import serial
+    from based_inventory.pipeline.models import SalesRow
+
+    version, *_ = inputs()
+    version = replace(
+        version,
+        rows=(
+            *version.rows,
+            SalesRow("BASED-HOLIDAY-GIFT-DIGITAL", "Digital reveal", "Shopify", 44),
+        ),
+    )
+    api = Mock()
+    api.metadata.return_value = {
+        "sheets": [
+            {
+                "properties": {
+                    "sheetId": 2106291003,
+                    "title": "Canonical Sales Raw",
+                    "gridProperties": {"rowCount": 100},
+                }
+            }
+        ]
+    }
+    api.values.side_effect = [
+        [[serial(version.day)]],
+        [[1, serial(version.day), "Product", 4, "sku", "Shopify"]],
+    ]
+    MerchantPublisher(Mock(spec=Store), api).verify_canonical(version)
+
+
+def test_published_canonical_receipt_uses_physical_rows_and_preserves_stock_receipt():
+    from dataclasses import replace
+
+    from based_inventory.pipeline.models import SalesRow, canonical, digest
+
+    version, history, rolling, daily = inputs()
+    version = replace(
+        version,
+        rows=(
+            *version.rows,
+            SalesRow("BASED-HOLIDAY-GIFT-DIGITAL", "Digital reveal", "Shopify", 44),
+        ),
+    )
+    plan = build_merchant_plan(
+        version, history, rolling, daily, [["sku", "Product", 1]], "source", {}
+    )
+    store = Mock(spec=Store)
+    store.plan_once.return_value = plan | {
+        "history_before": history,
+        "rolling_before": rolling,
+        "daily_before": daily,
+    }
+    publisher = MerchantPublisher(store, Mock(), sleep=Mock())
+    publisher.collect = Mock(
+        side_effect=[
+            {
+                "history": history,
+                "rolling": rolling,
+                "daily": daily,
+                "map": [["sku", "Product", 1]],
+                "notes": {},
+            },
+            {
+                "history": plan["history_after"],
+                "rolling": plan["rolling_after"],
+                "daily": plan["daily_after"],
+            },
+        ]
+    )
+    publisher.verify_canonical = Mock()
+    publisher.publish(version, "source")
+    receipt = next(c for c in store.record_receipt.call_args_list if c.args[1] == "canonical")
+    assert receipt.args[2] == digest(canonical([("sku", "Shopify", 4)]))
+    assert not any(c.args[1] == "inventory" for c in store.record_receipt.call_args_list)

@@ -212,9 +212,12 @@ def _run(args, now):
         if args.archive_only:
             print(f"Complete report already saved for {day}; no publication requested")
             return 0
+        delivery = archive.delivery_store(package, channel)
+        if not delivery.receipts(package.version_id):
+            archive.require_current_sources(package)
         _output(package, args.out_dir)
         file_id = SlackReport(token, channel).publish(
-            archive.delivery_store(package, channel),
+            delivery,
             package,
             summary_text=package.summary,
             report_title=f"BASED Daily SKU Sales Velocity | {package.day}",

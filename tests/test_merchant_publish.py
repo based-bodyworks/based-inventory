@@ -97,6 +97,28 @@ def test_one_version_drives_history_daily_and_rolling_without_spill_writes():
     assert result["rolling_after"][7][2:6] == [10, 6, 6, 22]
 
 
+def test_saved_digital_reveal_is_not_physical_demand_or_daily_units():
+    from dataclasses import replace
+
+    from based_inventory.pipeline.models import SalesRow
+
+    version, history, rolling, daily = inputs()
+    version = replace(
+        version,
+        rows=(
+            *version.rows,
+            SalesRow("BASED-HOLIDAY-GIFT-DIGITAL", "Digital gift reveal", "Shopify", 44),
+        ),
+    )
+    result = build_merchant_plan(
+        version, history, rolling, daily, [["sku", "Product", 1]], "source", {}
+    )
+    assert result["daily_after"][1][1:5] == [0, 4, 0, 4]
+    assert not any(r[3] == "BASED-HOLIDAY-GIFT-DIGITAL" for r in result["history_after"][1:])
+    assert "44 digital gift reveal entries excluded" in result["daily_after"][1][9]
+    assert version.totals["Shopify"] == 48  # original saved evidence is unchanged
+
+
 def test_missing_history_day_unknown_sold_sku_and_duplicate_keys_fail_closed():
     version, history, rolling, daily = inputs()
     with pytest.raises(ValueError, match="seven-day"):

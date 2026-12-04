@@ -7,6 +7,8 @@ import time
 from contextlib import suppress
 from datetime import date, timedelta
 
+from based_inventory.physical_scope import physical_sales_rows
+
 from .google_api import DYNAMIC_ID, ERP_ID, GoogleAPIError
 from .merchant_publish import build_merchant_plan, equal_rows, pad, serial, validate_plan_readback
 from .models import CHANNELS, canonical, digest
@@ -73,7 +75,7 @@ class MerchantPublisher:
         )
         target = serial(version.day)
         selected = [index + 1 for index, r in enumerate(dates) if r and r[0] == target]
-        expected = {(r.sku, r.channel): r.units for r in version.rows}
+        expected = {(r.sku, r.channel): r.units for r in physical_sales_rows(version.rows)}
         if not selected:
             if expected:
                 raise ValueError("Canonical sales formula readback is incomplete")
@@ -196,7 +198,7 @@ class MerchantPublisher:
             ("history", plan["history_after"]),
             ("rolling", plan["rolling_after"]),
             ("erp", merchant_daily(plan["daily_after"])),
-            ("canonical", [(r.sku, r.channel, r.units) for r in version.rows]),
+            ("canonical", [(r.sku, r.channel, r.units) for r in physical_sales_rows(version.rows)]),
         ):
             self.store.record_receipt(
                 version.version_id, destination, digest(canonical(content)), version.version_id
