@@ -350,6 +350,60 @@ def test_native_monitor_keeps_missing_warehouse_reasons(monkeypatch, capsys):
     assert "secret" not in str(result)
 
 
+def test_tracker_correction_only_publishes_exact_audited_version(monkeypatch, capsys):
+    import json
+
+    from based_inventory.pipeline import platform_trackers, runner
+
+    for key in (
+        "DATABASE_URL",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "GOOGLE_REFRESH_TOKEN",
+        "SLACK_BOT_TOKEN",
+        "SLACK_REPORT_CHANNEL_ID",
+    ):
+        monkeypatch.setenv(key, "test")
+    google, slack = object(), object()
+    monkeypatch.setattr(runner, "GoogleAPI", lambda *_: google)
+    monkeypatch.setattr(runner, "SlackReport", lambda *_: slack)
+    monkeypatch.setattr(runner, "Store", lambda *_: pytest.fail("Unexpected warehouse access"))
+    monkeypatch.setattr(
+        runner, "run_command", lambda *a, **k: pytest.fail("Unexpected pipeline command")
+    )
+    calls = []
+    version_id = "a" * 64
+
+    def publish(location, day, g, s, *, publish, correction_version):
+        calls.append((location, day, g, s, publish, correction_version))
+        return correction_version
+
+    monkeypatch.setattr(platform_trackers, "check_or_publish", publish)
+    args = ["tracker-correction", "--day", str(DAY), "--version", version_id]
+    for invalid in (
+        args[:3],
+        [args[0], *args[3:]],
+        [*args, "--fresh"],
+        [*args, "--at-local-time", "00:00"],
+    ):
+        with pytest.raises(SystemExit) as error:
+            runner.main(invalid)
+        assert error.value.code == 2
+    monkeypatch.setenv("PIPELINE_ALLOW_WRITES", "0")
+    assert runner.main(args) == 1
+    assert not calls
+    capsys.readouterr()
+
+    monkeypatch.setenv("PIPELINE_ALLOW_WRITES", "1")
+    assert runner.main(args) == 0
+    assert calls == [("test", DAY, google, slack, True, version_id)]
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "verified",
+        "day": str(DAY),
+        "report_version_id": version_id,
+    }
+
+
 def test_publish_disabled_before_any_run_or_lock(monkeypatch):
     monkeypatch.delenv("PIPELINE_ALLOW_WRITES")
     store = Store()

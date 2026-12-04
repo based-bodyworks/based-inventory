@@ -1,4 +1,4 @@
-"""Mirror the frozen Slack workbook into dedicated, strictly owned tracker tabs.
+"""Publish saved sales workbooks to dedicated, strictly owned tracker tabs.
 
 Warehouse-only history, canonical formulas and stock-cover demand are untouched.
 No sales collection or Slack publication happens in this module.
@@ -47,8 +47,16 @@ def _digest(rows):
     return digest(canonical(_normalize(rows)))
 
 
-def build_views(package):
+def build_views(package, *, corrected=False):
     """Use exact saved workbook cells, including n/a and source qualifications."""
+    title = "BASED saved daily sales report"
+    scope = "Exact saved Slack workbook values. Warehouse stock cover uses its separate warehouse source."
+    if corrected:
+        title = "BASED corrected daily sales report"
+        scope = (
+            "This report uses the audited sales correction. "
+            "The original Slack workbook is preserved. Warehouse stock cover uses its separate warehouse source."
+        )
     book = openpyxl.load_workbook(io.BytesIO(package.report), data_only=False, read_only=True)
     try:
         if set(book.sheetnames) != {"SKU Velocity", "Sources", "Methods"}:
@@ -73,13 +81,10 @@ def build_views(package):
                 rows.append(values)
             result[name] = _normalize(
                 [
-                    ["BASED saved daily sales report"],
+                    [title],
                     ["Reporting date", str(package.day), "Report version", package.version_id],
                     ["Workbook SHA-256", digest(package.report)],
-                    [
-                        "Scope",
-                        "Exact saved Slack workbook values. Warehouse stock cover uses its separate warehouse source.",
-                    ],
+                    ["Scope", scope],
                     [],
                     *rows,
                 ]
@@ -89,30 +94,47 @@ def build_views(package):
         book.close()
 
 
-def _plan(storage, package):
+def _plan(storage, package, supersedes):
     key = f"platform-tracker-plan:{package.day}:{package.version_id}"
     candidate = {
         "day": str(package.day),
         "version_id": package.version_id,
-        "views": build_views(package),
+        "views": build_views(package, corrected=supersedes is not None),
     }
+    if supersedes is not None:
+        candidate["supersedes"] = supersedes
     saved = storage._read(key)
     if saved is not None and saved != candidate:
         raise ValueError("Frozen platform tracker plan changed")
     return key, candidate
 
 
-def publish_views(storage, package, google):
+def publish_views(storage, package, google, *, supersedes=None):
     """Reconcile partial writes under one cross-date lock without hiding edits."""
     with storage.lock(LOCK_DAY):
-        key, plan = _plan(storage, package)
+        key, plan = _plan(storage, package, supersedes)
         cursor = storage._read(CURSOR)
         if cursor and date.fromisoformat(cursor["day"]) > package.day:
             raise ValueError("A later report owns the platform tracker views")
-        if (
-            cursor
-            and cursor["day"] == str(package.day)
-            and cursor["version_id"] != package.version_id
+        same_day = cursor is not None and cursor["day"] == str(package.day)
+        if supersedes is not None:
+            original_verified = (
+                same_day
+                and cursor["version_id"] == supersedes
+                and cursor["status"] == "verified"
+                and cursor.get("supersedes") is None
+            )
+            correction_started = (
+                same_day
+                and cursor["version_id"] == package.version_id
+                and cursor.get("supersedes") == supersedes
+            )
+            if not (original_verified or correction_started):
+                raise ValueError(
+                    "The audited correction must replace its verified original tracker version"
+                )
+        elif same_day and (
+            cursor["version_id"] != package.version_id or cursor.get("supersedes") is not None
         ):
             raise ValueError("A different report already owns this tracker date")
         previous = dict((cursor or {}).get("destinations", {}))
@@ -140,6 +162,8 @@ def publish_views(storage, package, google):
             "status": "pending",
             "destinations": previous,
         }
+        if supersedes is not None:
+            state["supersedes"] = supersedes
         for identity, actual_hash in current.items():
             state["destinations"].setdefault(identity, actual_hash)
         storage._write(CURSOR, state)
@@ -159,12 +183,12 @@ def publish_views(storage, package, google):
             storage._write(CURSOR, state)
         state["status"] = "verified"
         storage._write(CURSOR, state)
-        verify_views(storage, package, google)
+        verify_views(storage, package, google, supersedes=supersedes)
 
 
-def verify_views(storage, package, google):
+def verify_views(storage, package, google, *, supersedes=None):
     """Read-only provider verification, independent of success receipts."""
-    key, plan = _plan(storage, package)
+    key, plan = _plan(storage, package, supersedes)
     if storage._read(key) != plan:
         raise ValueError("Platform tracker saved plan is missing or differs")
     state = storage._read(CURSOR)
@@ -174,6 +198,7 @@ def verify_views(storage, package, google):
             "day": str(package.day),
             "version_id": package.version_id,
             "status": "verified",
+            "supersedes": supersedes,
         }.items()
     ):
         raise ValueError("Platform tracker version is missing or differs")
@@ -215,7 +240,46 @@ def report_inputs(storage, day, slack):
     return package, parsed
 
 
-def check_or_publish(location, day, google, slack, *, publish=False):
+def _audited_correction(storage, original, channel, version_id):
+    from based_inventory.sales_report_archive import SalesReportArchive, SalesReportPackage
+
+    archive = SalesReportArchive(storage)
+    audit = storage._read(f"sales-correction:{original.day}:{original.capture_id}") or {}
+    saved = audit.get("staged_package")
+    delivery = archive.delivery_store(original, channel).receipts(original.version_id).get("slack")
+    if (
+        not isinstance(saved, dict)
+        or saved.get("version_id") != version_id
+        or audit.get("replacement_package") != version_id
+        or audit.get("original_package")
+        != {"version_id": original.version_id, "payload": original.payload()}
+        or (delivery or {}).get("status") != "verified"
+        or audit.get("deliveries", {}).get(channel) != delivery
+    ):
+        raise ValueError(
+            "The requested version is not an audited correction of this delivered report"
+        )
+    package = SalesReportPackage.from_payload(saved["payload"])
+    if (
+        package.day != original.day
+        or package.version_id != version_id
+        or package.capture_id != audit.get("replacement_capture")
+    ):
+        raise ValueError("Saved tracker correction differs from its audit")
+    window = archive.window(package.day)
+    if (
+        len(window) != 7
+        or any(not source.complete for source in window.values())
+        or len({source.timezone for source in window.values()}) != 1
+        or package.history_ids != {str(day): source.capture_id for day, source in window.items()}
+    ):
+        raise ValueError(
+            "Audited tracker correction does not use seven complete current source days"
+        )
+    return package
+
+
+def check_or_publish(location, day, google, slack, *, publish=False, correction_version=None):
     """Join the frozen native report and its views, without collecting or sending."""
     from based_inventory.velocity_archive import VelocityArchive
 
@@ -223,10 +287,23 @@ def check_or_publish(location, day, google, slack, *, publish=False):
 
     if publish:
         require_writes()
+    elif correction_version is not None:
+        raise ValueError("Selecting a new tracker correction requires publishing")
     with VelocityArchive(location, read_only=not publish) as storage:
         package, _ = report_inputs(storage, day, slack)
+        cursor = storage._read(CURSOR) or {}
+        if (
+            correction_version is None
+            and cursor.get("day") == str(day)
+            and cursor.get("supersedes") == package.version_id
+        ):
+            correction_version = cursor["version_id"]
+        supersedes = None
+        if correction_version is not None:
+            supersedes = package.version_id
+            package = _audited_correction(storage, package, slack.channel, correction_version)
         if publish:
-            publish_views(storage, package, google)
+            publish_views(storage, package, google, supersedes=supersedes)
         else:
-            verify_views(storage, package, google)
+            verify_views(storage, package, google, supersedes=supersedes)
         return package.version_id
