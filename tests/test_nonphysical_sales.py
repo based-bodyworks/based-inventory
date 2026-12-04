@@ -2,7 +2,7 @@ import pytest
 
 from based_inventory.all_channel_sales import SalesDay, normalize_online_rows
 from based_inventory.pipeline.models import SalesRow
-from tests.test_all_channel_sales import empty_registry, model
+from tests.test_all_channel_sales import DAY, empty_registry, model
 
 SKU = "BASED-HOLIDAY-GIFT-DIGITAL"
 
@@ -30,10 +30,10 @@ def test_only_verified_shopify_digital_placeholder_is_excluded():
     assert issues
 
 
-def legacy_capture():
+def legacy_capture(day=DAY):
     from based_inventory.all_channel_sales import decode_source_proof, encode_proof
 
-    payload = model([SalesRow(SKU, "Unmapped", "Shopify", 2)]).payload()
+    payload = model([SalesRow(SKU, "Unmapped", "Shopify", 2)], day=day).payload()
     source = payload["sources"]["Shopify"]
     source["issues"] = [f"Unmapped physical SKU: {SKU}"]
     proof = decode_source_proof(source)
@@ -199,3 +199,114 @@ def test_pg_missing_history_blocks_correction(pg_archive):
     with pytest.raises(ValueError, match="missing|Seven"):
         reconcile_unsent(pg_archive, old.day, old.capture_id, package.version_id, apply=True)
     assert archive.latest_day(old.day) == old
+
+
+def test_pg_frozen_package_still_verifies_against_audited_original_source(pg_archive):
+    from based_inventory.nonphysical_sales import correct_digital_gift
+
+    old, package, archive = saved_legacy(pg_archive)
+    archive.delivery_store(package, "inventory").record_receipt(
+        package.version_id, "slack", package.payload()["report_sha256"], "old-file"
+    )
+    corrected = correct_digital_gift(old)
+    pg_archive._write(
+        f"sales-correction:{old.day}:{old.capture_id}",
+        {
+            "original_source": {"capture_id": old.capture_id, "payload": old.payload()},
+            "replacement_capture": corrected.capture_id,
+        },
+    )
+    pg_archive._write(
+        f"sales-day:{old.day}",
+        {"capture_id": corrected.capture_id, "payload": corrected.payload()},
+    )
+
+    assert archive.window(old.day)[old.day].complete
+    assert archive.latest_package(old.day) == package
+    assert (
+        archive.delivery_store(package, "inventory").receipts(package.version_id)["slack"][
+            "provider_id"
+        ]
+        == "old-file"
+    )
+
+
+def saved_two_day_gap(storage):
+    from datetime import timedelta
+
+    from based_inventory.sales_report_archive import SalesReportPackage
+
+    first, first_report, archive = saved_legacy(storage)
+    second = archive.save_day(legacy_capture(first.day + timedelta(days=1)))
+    second_report = archive.save_package(
+        SalesReportPackage(
+            day=second.day,
+            capture_id=second.capture_id,
+            history_ids={
+                str(day): source.capture_id for day, source in archive.window(second.day).items()
+            },
+            summary="Original report already sent",
+            report=b"already distributed workbook",
+        )
+    )
+    expected = {
+        first.day: (first.capture_id, first_report.version_id),
+        second.day: (second.capture_id, second_report.version_id),
+    }
+    return first_report, second_report, archive, expected
+
+
+def test_pg_repair_both_days_preserves_delivered_bytes_and_fixes_future_history(pg_archive):
+    from based_inventory.nonphysical_sales import reconcile_saved_window
+
+    first, second, archive, expected = saved_two_day_gap(pg_archive)
+    delivery = archive.delivery_store(second, "inventory")
+    delivery.record_receipt(second.version_id, "slack", second.payload()["report_sha256"], "file")
+    preview = reconcile_saved_window(pg_archive, expected)
+    assert not archive.latest_day(first.day).complete
+    assert not archive.latest_day(second.day).complete
+    assert preview[second.day].history_ids[str(first.day)] == preview[first.day].capture_id
+
+    result = reconcile_saved_window(pg_archive, expected, apply=True)
+    assert all(source.complete for source in archive.window(second.day).values())
+    assert archive.latest_package(first.day) == result[first.day]
+    assert archive.latest_package(second.day) == second
+    assert delivery.receipts(second.version_id)["slack"]["provider_id"] == "file"
+    audit = pg_archive._read(f"sales-correction:{second.day}:{second.capture_id}")
+    assert (
+        audit["original_package"]["payload"]["report_base64"] == second.payload()["report_base64"]
+    )
+    assert audit["staged_package"]["payload"] == result[second.day].payload()
+    assert result[second.day].history_ids[str(first.day)] == result[first.day].capture_id
+
+
+def test_pg_window_correction_refuses_pending_delivery(pg_archive):
+    from based_inventory.nonphysical_sales import reconcile_saved_window
+
+    first, second, archive, expected = saved_two_day_gap(pg_archive)
+    archive.delivery_store(second, "inventory").record_receipt(
+        second.version_id, "slack", second.payload()["report_sha256"], "reserved", status="pending"
+    )
+    with pytest.raises(ValueError, match="delivery is unresolved"):
+        reconcile_saved_window(pg_archive, expected, apply=True)
+    assert archive.latest_package(first.day) == first
+    assert archive.latest_day(first.day).capture_id == first.capture_id
+
+
+def test_pg_window_correction_is_atomic_across_both_dates(pg_archive, monkeypatch):
+    from based_inventory.nonphysical_sales import reconcile_saved_window
+
+    first, second, archive, expected = saved_two_day_gap(pg_archive)
+    write = pg_archive._write
+
+    def fail(key, value, **kwargs):
+        if key == f"sales-day:{second.day}":
+            raise RuntimeError("second source write failed")
+        write(key, value, **kwargs)
+
+    monkeypatch.setattr(pg_archive, "_write", fail)
+    with pytest.raises(RuntimeError, match="second source write failed"):
+        reconcile_saved_window(pg_archive, expected, apply=True)
+    assert archive.latest_package(first.day) == first
+    assert archive.latest_package(second.day) == second
+    assert pg_archive._read(f"sales-correction:{first.day}:{first.capture_id}") is None

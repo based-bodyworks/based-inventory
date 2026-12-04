@@ -113,9 +113,12 @@ class SalesReportArchive:
         self.storage = storage
 
     def latest_day(self, day: date):
+        return self._decode_day(day, self.storage._read(f"sales-day:{day}"))
+
+    @staticmethod
+    def _decode_day(day: date, record):
         from based_inventory.all_channel_sales import SalesDay
 
-        record = self.storage._read(f"sales-day:{day}")
         if record is None:
             return None
         try:
@@ -125,6 +128,17 @@ class SalesReportArchive:
             return current
         except (KeyError, TypeError):
             raise ValueError("Invalid saved sales source capture") from None
+
+    def captured_day(self, day: date, capture_id: str):
+        """Read the exact source behind a report, including an audited original."""
+        current = self.latest_day(day)
+        if current is not None and current.capture_id == capture_id:
+            return current
+        audit = self.storage._read(f"sales-correction:{day}:{capture_id}")
+        original = self._decode_day(day, audit.get("original_source")) if audit else None
+        if original is None or original.capture_id != capture_id:
+            raise ValueError("Saved sales report source capture is missing or changed")
+        return original
 
     def save_day(self, current):
         from based_inventory.all_channel_sales import SalesDay
@@ -152,9 +166,7 @@ class SalesReportArchive:
 
     def _verify_sources(self, package: SalesReportPackage):
         for key, identity in package.history_ids.items():
-            current = self.latest_day(date.fromisoformat(key))
-            if current is None or current.capture_id != identity:
-                raise ValueError("Saved sales report source capture is missing or changed")
+            self.captured_day(date.fromisoformat(key), identity)
 
     def latest_package(self, day: date):
         record = self.storage._read(f"sales-package:{day}")

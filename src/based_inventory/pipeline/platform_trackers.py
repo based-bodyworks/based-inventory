@@ -204,7 +204,7 @@ def report_inputs(storage, day, slack):
     if receipt.get("status") != "verified":
         raise ValueError("Native sales report delivery is not verified")
     slack.verify(receipt["provider_id"], package)
-    source = archive.latest_day(day)
+    source = archive.captured_day(day, package.capture_id)
     parsed = decode_source_proof(source.sources["Target"])["parsed"]
     if (
         parsed.get("date") != str(day)

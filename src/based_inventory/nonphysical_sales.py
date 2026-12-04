@@ -1,4 +1,4 @@
-"""Narrow, proof-preserving correction of an unsent digital gift capture."""
+"""Correct physical unit history while preserving the original delivery evidence."""
 
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
@@ -49,6 +49,112 @@ def correct_digital_gift(current):
     return corrected
 
 
+def _replacement(original, history):
+    current = history[original.day]
+    if len(history) != 7 or not all(record.complete for record in history.values()):
+        raise ValueError("Seven complete source days are required")
+    if any(record.timezone != current.timezone for record in history.values()):
+        raise ValueError("Sales history has mixed reporting timezones")
+    return SalesReportPackage(
+        day=original.day,
+        capture_id=current.capture_id,
+        history_ids={str(day): record.capture_id for day, record in history.items()},
+        summary=render_sales_report(current, history, original.merchant),
+        report=build_sales_workbook(current, history, original.merchant),
+        merchant=original.merchant,
+    )
+
+
+def _package_record(package):
+    return {"version_id": package.version_id, "payload": package.payload()}
+
+
+def reconcile_saved_window(storage, expected, *, apply=False):
+    """Correct two consecutive source dates without invalidating delivered workbooks.
+
+    For an unsent date, replace the report. For a delivered date, keep its exact
+    report and receipt in place and stage the revised workbook in the audit.
+    This operation does not send a report or publish any workbook views.
+    """
+    days = sorted(expected)
+    if len(days) != 2 or days[1] - days[0] != timedelta(days=1):
+        raise ValueError("A correction window requires two consecutive dates")
+    connection = storage._connection
+    if connection is None or (apply and storage.read_only):
+        raise ValueError("Correction requires PostgreSQL and writes must be authorized to apply")
+    archive = SalesReportArchive(storage)
+    originals, corrected, delivered = {}, {}, set()
+    with ExitStack() as locks:
+        for offset in range(8):
+            locks.enter_context(storage.lock(days[0] + timedelta(days=offset)))
+        locks.enter_context(connection.transaction())
+        for day in days:
+            old = archive.latest_day(day)
+            package = archive.latest_package(day)
+            if (
+                old is None
+                or package is None
+                or (old.capture_id, package.version_id) != expected[day]
+            ):
+                raise ValueError(
+                    f"Saved source or package differs from expected correction for {day}"
+                )
+            if old.capture_id != package.capture_id:
+                raise ValueError(f"A correction already exists for {day}")
+            for row in connection.execute(
+                "SELECT archive_key, payload FROM daily_velocity_archive WHERE archive_key LIKE %s",
+                (f"all-channel-delivery:{day}:%",),
+            ).fetchall():
+                channel = row["payload"].get("channel")
+                if not channel or row["archive_key"] != f"all-channel-delivery:{day}:{channel}":
+                    raise ValueError(f"Saved delivery is unresolved for {day}")
+                receipt = archive.delivery_store(package, channel).receipts(package.version_id)
+                if receipt.get("slack", {}).get("status") != "verified":
+                    raise ValueError(f"Saved delivery is unresolved for {day}")
+                delivered.add(day)
+            originals[day] = package
+            corrected[day] = correct_digital_gift(old)
+
+        replacements = {}
+        for day in days:
+            history = archive.window(day)
+            history.update({key: corrected[key] for key in days if key <= day})
+            replacements[day] = _replacement(originals[day], history)
+        if not apply:
+            return replacements
+
+        for day in days:
+            capture_id = expected[day][0]
+            audit_key = f"sales-correction:{day}:{capture_id}"
+            if storage._read(audit_key) is not None:
+                raise ValueError(f"Correction audit already exists for {day}")
+            replacement = replacements[day]
+            storage._write(
+                audit_key,
+                {
+                    "reason": "Verified Shopify digital Mystery Gift reveal ships no physical product",
+                    "corrected_at": datetime.now(UTC).isoformat(),
+                    "original_source": storage._read(f"sales-day:{day}"),
+                    "original_package": _package_record(originals[day]),
+                    "replacement_capture": replacement.capture_id,
+                    "replacement_package": replacement.version_id,
+                    "staged_package": _package_record(replacement) if day in delivered else None,
+                },
+                once=True,
+            )
+            storage._write(
+                f"sales-day:{day}",
+                {"capture_id": replacement.capture_id, "payload": corrected[day].payload()},
+            )
+            if day not in delivered:
+                storage._write(f"sales-package:{day}", _package_record(replacement))
+        for day in days:
+            expected_package = originals[day] if day in delivered else replacements[day]
+            if archive.latest_package(day) != expected_package:
+                raise ValueError(f"Corrected sales package failed readback for {day}")
+        return replacements
+
+
 def reconcile_unsent(storage, day, expected_capture, expected_package, *, apply=False):
     """Require PostgreSQL, exact old identities, no receipt, and one transaction.
 
@@ -92,16 +198,7 @@ def reconcile_unsent(storage, day, expected_capture, expected_package, *, apply=
         corrected = correct_digital_gift(old)
         history = archive.window(day)
         history[day] = corrected
-        if len(history) != 7 or not all(record.complete for record in history.values()):
-            raise ValueError("Seven complete source days are required")
-        new = SalesReportPackage(
-            day=day,
-            capture_id=corrected.capture_id,
-            history_ids={str(key): value.capture_id for key, value in history.items()},
-            summary=render_sales_report(corrected, history, package.merchant),
-            report=build_sales_workbook(corrected, history, package.merchant),
-            merchant=package.merchant,
-        )
+        new = _replacement(package, history)
         if apply:
             audit_key = f"sales-correction:{day}:{expected_capture}"
             if storage._read(audit_key) is not None:
@@ -122,8 +219,6 @@ def reconcile_unsent(storage, day, expected_capture, expected_package, *, apply=
                 f"sales-day:{day}",
                 {"capture_id": corrected.capture_id, "payload": corrected.payload()},
             )
-            storage._write(
-                f"sales-package:{day}", {"version_id": new.version_id, "payload": new.payload()}
-            )
+            storage._write(f"sales-package:{day}", _package_record(new))
             assert archive.latest_package(day).version_id == new.version_id
         return new
