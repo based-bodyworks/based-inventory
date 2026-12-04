@@ -182,7 +182,13 @@ class SalesReportArchive:
         return package
 
     def save_package(self, package: SalesReportPackage):
-        self._verify_sources(package)
+        existing = self.latest_package(package.day)
+        if existing is not None and existing.version_id == package.version_id:
+            return existing
+        for key, identity in package.history_ids.items():
+            current = self.latest_day(date.fromisoformat(key))
+            if current is None or current.capture_id != identity:
+                raise ValueError("New sales report does not use current source captures")
         self.storage._write(
             f"sales-package:{package.day}",
             {"version_id": package.version_id, "payload": package.payload()},

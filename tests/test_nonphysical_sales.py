@@ -267,7 +267,9 @@ def test_pg_repair_both_days_preserves_delivered_bytes_and_fixes_future_history(
     assert not archive.latest_day(second.day).complete
     assert preview[second.day].history_ids[str(first.day)] == preview[first.day].capture_id
 
-    result = reconcile_saved_window(pg_archive, expected, apply=True)
+    reviewed = {day: package.version_id for day, package in preview.items()}
+    result = reconcile_saved_window(pg_archive, expected, apply=True, reviewed=reviewed)
+    assert result[second.day].report == preview[second.day].report
     assert all(source.complete for source in archive.window(second.day).values())
     assert archive.latest_package(first.day) == result[first.day]
     assert archive.latest_package(second.day) == second
@@ -297,6 +299,8 @@ def test_pg_window_correction_is_atomic_across_both_dates(pg_archive, monkeypatc
     from based_inventory.nonphysical_sales import reconcile_saved_window
 
     first, second, archive, expected = saved_two_day_gap(pg_archive)
+    preview = reconcile_saved_window(pg_archive, expected)
+    reviewed = {day: package.version_id for day, package in preview.items()}
     write = pg_archive._write
 
     def fail(key, value, **kwargs):
@@ -306,7 +310,71 @@ def test_pg_window_correction_is_atomic_across_both_dates(pg_archive, monkeypatc
 
     monkeypatch.setattr(pg_archive, "_write", fail)
     with pytest.raises(RuntimeError, match="second source write failed"):
-        reconcile_saved_window(pg_archive, expected, apply=True)
+        reconcile_saved_window(pg_archive, expected, apply=True, reviewed=reviewed)
     assert archive.latest_package(first.day) == first
     assert archive.latest_package(second.day) == second
     assert pg_archive._read(f"sales-correction:{first.day}:{first.capture_id}") is None
+
+
+def test_pg_correction_blocks_a_later_unsent_package(pg_archive):
+    from datetime import timedelta
+
+    from based_inventory.nonphysical_sales import reconcile_saved_window
+    from based_inventory.sales_report_archive import SalesReportPackage
+
+    first, second, archive, expected = saved_two_day_gap(pg_archive)
+    later = archive.save_day(model(day=second.day + timedelta(days=1)))
+    frozen = archive.save_package(
+        SalesReportPackage(
+            day=later.day,
+            capture_id=later.capture_id,
+            history_ids={
+                str(day): source.capture_id for day, source in archive.window(later.day).items()
+            },
+            summary="Later report waiting for delivery",
+            report=b"later workbook",
+        )
+    )
+    with pytest.raises(ValueError, match="dependent report.*delivery"):
+        reconcile_saved_window(pg_archive, expected)
+    assert archive.latest_package(later.day) == frozen
+    assert archive.latest_package(first.day) == first
+
+
+def test_pg_retry_cannot_apply_a_replacement_other_than_the_reviewed_preview(pg_archive):
+    from based_inventory.nonphysical_sales import reconcile_saved_window
+
+    first, second, archive, expected = saved_two_day_gap(pg_archive)
+    preview = reconcile_saved_window(pg_archive, expected)
+    reviewed = {first.day: preview[first.day].version_id, second.day: "0" * 64}
+    with pytest.raises(ValueError, match="reviewed replacement"):
+        reconcile_saved_window(pg_archive, expected, apply=True, reviewed=reviewed)
+    assert archive.latest_package(first.day) == first
+    assert archive.latest_package(second.day) == second
+
+
+def test_pg_cannot_freeze_a_new_report_against_superseded_history(pg_archive):
+    from datetime import timedelta
+
+    from based_inventory.nonphysical_sales import reconcile_saved_window
+    from based_inventory.sales_report_archive import SalesReportPackage
+
+    _, second, archive, expected = saved_two_day_gap(pg_archive)
+    preview = reconcile_saved_window(pg_archive, expected)
+    reviewed = {day: package.version_id for day, package in preview.items()}
+    reconcile_saved_window(pg_archive, expected, apply=True, reviewed=reviewed)
+    next_day = archive.save_day(model(day=second.day + timedelta(days=1)))
+    retained_old_history = {
+        str(next_day.day): next_day.capture_id,
+        str(second.day): second.capture_id,
+    }
+    stale = SalesReportPackage(
+        day=next_day.day,
+        capture_id=next_day.capture_id,
+        history_ids=retained_old_history,
+        summary="Report derived from stale history",
+        report=b"stale workbook",
+    )
+    with pytest.raises(ValueError, match="current source captures"):
+        archive.save_package(stale)
+    assert archive.latest_package(next_day.day) is None
