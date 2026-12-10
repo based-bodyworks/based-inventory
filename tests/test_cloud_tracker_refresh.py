@@ -268,7 +268,10 @@ def test_failed_readback_never_records_source_receipts(monkeypatch):
 
 @pytest.mark.parametrize("cache_type", [None, "str", "e"])
 @pytest.mark.parametrize("forecast", [0, 30])
-def test_cloud_workbook_updates_daily_summary_chart_caches_without_excel(cache_type, forecast):
+@pytest.mark.parametrize("formula_attributes", [False, True])
+def test_cloud_workbook_updates_daily_summary_chart_caches_without_excel(
+    cache_type, forecast, formula_attributes
+):
     from io import BytesIO
     from pathlib import Path
     from zipfile import ZipFile
@@ -314,14 +317,16 @@ def test_cloud_workbook_updates_daily_summary_chart_caches_without_excel(cache_t
     parsed["products"][0]["week_forecast_units"] = forecast
     parsed["grand"]["week_forecast_units"] = forecast
     before = path.read_bytes()
-    if cache_type:
+    if cache_type or formula_attributes:
         import re
 
         output = BytesIO()
         with ZipFile(BytesIO(before)) as original, ZipFile(output, "w") as changed:
             for info in original.infolist():
                 content = original.read(info.filename)
-                if info.filename == "xl/worksheets/sheet2.xml":
+                if formula_attributes and info.filename.startswith("xl/worksheets/"):
+                    content = content.replace(b"<f>", b'<f aca="0">')
+                if cache_type and info.filename == "xl/worksheets/sheet2.xml":
                     text = content.decode()
                     for column in ("B", "C", "E", "F", "G", "L"):
                         pattern = re.compile(r'(<c\b(?=[^>]*\br="' + column + r'6")[^>]*)(>)')

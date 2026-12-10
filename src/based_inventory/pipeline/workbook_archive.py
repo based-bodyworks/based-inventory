@@ -116,7 +116,12 @@ def guard_variance_formulas(xml, formulas):
             formula = root.find("s:f", NS)
             if formula is None or formula.text not in {old, guarded}:
                 raise ValueError("Unsupported Target variance formula")
-            body, count = re.subn(r"<f>.*?</f>", "<f>" + escape(guarded) + "</f>", body, flags=re.S)
+            body, count = re.subn(
+                r"(<f\b[^>]*>).*?(</f>)",
+                lambda formula_match: formula_match[1] + escape(guarded) + formula_match[2],
+                body,
+                flags=re.S,
+            )
             if count != 1:
                 raise ValueError("Target variance formula layout changed")
             return match[1] + body + match[3]
