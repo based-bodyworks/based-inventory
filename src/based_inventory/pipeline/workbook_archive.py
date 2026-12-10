@@ -28,7 +28,7 @@ def metadata(google, file_id):
         raise ValueError("A configured existing cloud Target workbook file ID is required")
     result = google.json(
         "GET",
-        f'https://www.googleapis.com/drive/v3/files/{quote(file_id,safe="")}',
+        f"https://www.googleapis.com/drive/v3/files/{quote(file_id, safe='')}",
         params={
             "supportsAllDrives": "true",
             "fields": "id,driveId,parents,mimeType,trashed,version,md5Checksum",
@@ -101,6 +101,30 @@ def patch_cells(content: bytes, sheet_name: str, changes: dict[str, object]) -> 
                     xml.encode() if member.filename == path else archive.read(member.filename),
                 )
     return output.getvalue()
+
+
+def guard_variance_formulas(xml, formulas):
+    """Migrate only exact known ratio formulas; retain guards on repeated runs."""
+    from xml.sax.saxutils import escape
+
+    for address, (old, guarded) in formulas.items():
+        pattern = re.compile(r'(<c\b(?=[^>]*\br="' + address + r'")[^>]*>)(.*?)(</c>)', re.S)
+
+        def replace(match, old=old, guarded=guarded):
+            body = match[2]
+            root = ET.fromstring('<root xmlns="' + NS["s"] + '">' + body + "</root>")
+            formula = root.find("s:f", NS)
+            if formula is None or formula.text not in {old, guarded}:
+                raise ValueError("Unsupported Target variance formula")
+            body, count = re.subn(r"<f>.*?</f>", "<f>" + escape(guarded) + "</f>", body, flags=re.S)
+            if count != 1:
+                raise ValueError("Target variance formula layout changed")
+            return match[1] + body + match[3]
+
+        xml, count = pattern.subn(replace, xml)
+        if count != 1:
+            raise ValueError("Target variance formula cell missing: " + address)
+    return xml
 
 
 def target_workbook_update(content, parsed):
@@ -188,6 +212,10 @@ def target_workbook_update(content, parsed):
         "V": "https://mail.google.com/mail/u/0/#all/" + parsed["message_id"],
         "W": parsed["message_id"],
     }
+    if forecast == 0:
+        values["U"] += (
+            " Source product forecast is 0; percentage variance is unavailable. No replacement forecast inferred."
+        )
     extras = parsed.get("workbook_summary", {})
     if any(
         extras.get(field) is None
@@ -210,10 +238,10 @@ def target_workbook_update(content, parsed):
     # The known formulas are validated before touching their cached values.
     expected_formulas = {
         "B": f'IF($A{row}="","",$A{row}+MOD(6-WEEKDAY($A{row},2),7))',
-        "C": f'IF($A{row}="","",MAX(1,$A{row}-$A{row-1}))',
-        "E": f'IF($A{row}="","",$I{row}-IF($B{row}=$B{row-1},$I{row-1},0))',
-        "F": f'IF($A{row}="","",$J{row}-IF($B{row}=$B{row-1},$J{row-1},0))',
-        "G": f'IF($A{row}="","",$K{row}-IF($B{row}=$B{row-1},$K{row-1},0))',
+        "C": f'IF($A{row}="","",MAX(1,$A{row}-$A{row - 1}))',
+        "E": f'IF($A{row}="","",$I{row}-IF($B{row}=$B{row - 1},$I{row - 1},0))',
+        "F": f'IF($A{row}="","",$J{row}-IF($B{row}=$B{row - 1},$J{row - 1},0))',
+        "G": f'IF($A{row}="","",$K{row}-IF($B{row}=$B{row - 1},$K{row - 1},0))',
         "L": f'IF($A{row}="","",$J{row}/$K{row}-1)',
     }
     cached = load_workbook(BytesIO(content), read_only=True, data_only=True)["Daily Data"]
@@ -233,10 +261,8 @@ def target_workbook_update(content, parsed):
         "E": parsed["derived_daily_retail"],
         "F": parsed["derived_daily_units"],
         "G": forecast - previous_forecast,
-        "L": values["J"] / forecast - 1 if forecast else None,
+        "L": values["J"] / forecast - 1 if forecast else "n/a",
     }
-    if caches["L"] is None:
-        raise ValueError("Zero Target forecast cannot populate WTD variance formula")
     with zipfile.ZipFile(BytesIO(updated)) as archive:
         # The current template's Daily Data is sheet2. Verify relationship rather
         # than trusting that the name always means a fixed XML member.
@@ -249,8 +275,14 @@ def target_workbook_update(content, parsed):
         target = next(r.get("Target") for r in rels if r.get("Id") == rid)
         path = target.lstrip("/") if target.startswith("/") else posixpath.normpath("xl/" + target)
         text = archive.read(path).decode()
+        old_variance = expected_formulas["L"]
+        guarded_variance = f'IF($A{row}="","",IF($K{row}=0,"n/a",$J{row}/$K{row}-1))'
+        text = guard_variance_formulas(text, {f"L{row}": (old_variance, guarded_variance)})
         for col, value in caches.items():
-            if ws.cell(row, ord(col) - 64).value != "=" + expected_formulas[col]:
+            accepted = {"=" + expected_formulas[col]}
+            if col == "L":
+                accepted.add("=" + guarded_variance)
+            if ws.cell(row, ord(col) - 64).value not in accepted:
                 raise ValueError("Target workbook formula contract changed at " + col + str(row))
             pattern = re.compile(
                 r'(<c\b(?=[^>]*\br="' + col + str(row) + r'")[^>]*>)(.*?)(</c>)', re.S
@@ -258,6 +290,8 @@ def target_workbook_update(content, parsed):
 
             def cache(match, value=value):
                 opening = re.sub(r'\s+t="[^"]*"', "", match.group(1))
+                if isinstance(value, str):
+                    opening = opening[:-1] + ' t="str">'
                 body, count = re.subn(
                     r"<v\b[^>]*?(?:/>|>.*?</v>)",
                     f"<v>{value}</v>",
@@ -379,13 +413,11 @@ def refresh_summary_caches(content):
         "B36": "COUNT('Daily Data'!$A$5:$A$500)",
         "B37": "INDEX('Daily Data'!$T$5:$T$500,MATCH(MAX('Daily Data'!$A$5:$A$500),'Daily Data'!$A$5:$A$500,0))",
     }
-    if not total(6):
-        raise ValueError("Target forecast total is zero")
     cache = {
         "A7": total(4),
         "C7": total(5),
         "E7": total(6),
-        "G7": total(5) / total(6) - 1,
+        "G7": total(5) / total(6) - 1 if total(6) else "n/a",
         "I7": number(latest[12]),
         "K7": number(latest[14]),
         "B35": number(latest[0]),
@@ -409,10 +441,8 @@ def refresh_summary_caches(content):
             )
         expected[f"E{n}"] = f'IF(B{n}="","",C{n}/D{n}-1)'
         totals = [sum(number(r[c]) for r in cohort) for c in (4, 5, 6)]
-        if cohort and not totals[2]:
-            raise ValueError("Target monthly forecast is zero")
         for col, value in zip(
-            "BCDE", [*totals, totals[1] / totals[2] - 1 if cohort else None], strict=True
+            "BCDE", [*totals, totals[1] / totals[2] - 1 if totals[2] else "n/a"], strict=True
         ):
             cache[f"{col}{n}"] = value if cohort else None
         if cohort:
@@ -425,7 +455,14 @@ def refresh_summary_caches(content):
         for c in r
         if isinstance(c.value, str) and c.value.startswith("=")
     }
-    if actual != expected:
+    guarded = {"G7": (expected["G7"], 'IF(E7=0,"n/a",C7/E7-1)')}
+    for n in range(13, 31):
+        guarded[f"E{n}"] = (expected[f"E{n}"], f'IF(B{n}="","",IF(D{n}=0,"n/a",C{n}/D{n}-1))')
+    comparable = dict(actual)
+    for address, (old, new) in guarded.items():
+        if comparable.get(address) == new:
+            comparable[address] = old
+    if comparable != expected:
         raise ValueError("Unsupported Target Summary formula; cached recalculation refused")
     if last_month is None:
         raise ValueError("Target monthly chart has no source dates")
@@ -435,12 +472,13 @@ def refresh_summary_caches(content):
         # Both known sheet names and relationship targets were inspected. Require
         # the same template member identities before updating cached formulas.
         text = archive.read("xl/worksheets/sheet1.xml").decode()
+        text = guard_variance_formulas(text, guarded)
         for address, value in cache.items():
             pattern = re.compile(r'(<c\b(?=[^>]*\br="' + address + r'")[^>]*>)(.*?)(</c>)', re.S)
 
             def replace(match, value=value):
                 opening = re.sub(r'\s+t="[^"]*"', "", match.group(1))
-                if value is None:
+                if value is None or isinstance(value, str):
                     opening = opening[:-1] + ' t="str">'
                 body = re.sub(r"<v\b[^>]*?(?:/>|>.*?</v>)", "", match.group(2), flags=re.S)
                 return (

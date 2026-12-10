@@ -267,7 +267,8 @@ def test_failed_readback_never_records_source_receipts(monkeypatch):
 
 
 @pytest.mark.parametrize("cache_type", [None, "str", "e"])
-def test_cloud_workbook_updates_daily_summary_chart_caches_without_excel(cache_type):
+@pytest.mark.parametrize("forecast", [0, 30])
+def test_cloud_workbook_updates_daily_summary_chart_caches_without_excel(cache_type, forecast):
     from io import BytesIO
     from pathlib import Path
     from zipfile import ZipFile
@@ -310,6 +311,8 @@ def test_cloud_workbook_updates_daily_summary_chart_caches_without_excel(cache_t
             "received_serial": 46324,
         },
     }
+    parsed["products"][0]["week_forecast_units"] = forecast
+    parsed["grand"]["week_forecast_units"] = forecast
     before = path.read_bytes()
     if cache_type:
         import re
@@ -323,9 +326,11 @@ def test_cloud_workbook_updates_daily_summary_chart_caches_without_excel(cache_t
                     for column in ("B", "C", "E", "F", "G", "L"):
                         pattern = re.compile(r'(<c\b(?=[^>]*\br="' + column + r'6")[^>]*)(>)')
                         text, count = pattern.subn(
-                            lambda match: re.sub(r'\s+t="[^"]*"', "", match[1])
-                            + f' t="{cache_type}"'
-                            + match[2],
+                            lambda match: (
+                                re.sub(r'\s+t="[^"]*"', "", match[1])
+                                + f' t="{cache_type}"'
+                                + match[2]
+                            ),
                             text,
                         )
                         assert count == 1
@@ -336,11 +341,29 @@ def test_cloud_workbook_updates_daily_summary_chart_caches_without_excel(cache_t
     native = load_workbook(BytesIO(after), data_only=True)
     assert native["Daily Data"]["F6"].value == 5
     assert native["Daily Data"]["E6"].value == 50
-    assert native["Daily Data"]["G6"].value == 10
+    assert native["Daily Data"]["G6"].value == forecast - 20
     assert native["Daily Data"]["B6"].value == 46326
     assert native["Daily Data"]["C6"].value == 1
-    assert native["Daily Data"]["L6"].value == -0.5
+    assert native["Daily Data"]["L6"].value == (-0.5 if forecast else "n/a")
     assert native["Summary"]["C7"].value == 15
+    assert native["Summary"]["G7"].value == (-0.5 if forecast else "n/a")
+    assert native["Summary"]["E16"].value == (-0.5 if forecast else "n/a")
+    # Saved workbooks with guarded formulas remain valid on replay.
+    assert target_workbook_update(after, parsed) == after
+    if not forecast:
+        assert "Source product forecast is 0" in native["Daily Data"]["U6"].value
+    # Returning forecasts resume numeric percentages on the next reporting day.
+    from copy import deepcopy
+
+    tomorrow = deepcopy(parsed)
+    tomorrow["date"] = "2026-10-29"
+    tomorrow["sheets_date_serial"] += 1
+    tomorrow["products"][0]["week_units"] = 20
+    tomorrow["products"][0]["week_forecast_units"] = 60
+    tomorrow["grand"]["week_forecast_units"] = 60
+    resumed = load_workbook(BytesIO(target_workbook_update(after, tomorrow)), data_only=True)
+    assert resumed["Daily Data"]["L7"].value == pytest.approx(20 / 60 - 1)
+    assert resumed["Summary"]["G7"].value == pytest.approx(20 / 60 - 1)
     assert native["Summary"]["B16"].value == 150
     assert native["Summary"]["B36"].value == 2
     with ZipFile(BytesIO(before)) as first, ZipFile(BytesIO(after)) as second:
@@ -354,6 +377,8 @@ def test_cloud_workbook_updates_daily_summary_chart_caches_without_excel(cache_t
         assert b"<c:v>150</c:v>" in second.read("xl/charts/chart1.xml")
     formulas = load_workbook(BytesIO(after), data_only=False)
     assert formulas["Daily Data"]["F6"].value.startswith("=IF(")
+    assert formulas["Daily Data"]["L6"].value == '=IF($A6="","",IF($K6=0,"n/a",$J6/$K6-1))'
+    assert formulas["Summary"]["G7"].value == '=IF(E7=0,"n/a",C7/E7-1)'
     assert formulas["Summary"]["A7"].value == "=SUM('Daily Data'!$E$5:$E$500)"
 
 
