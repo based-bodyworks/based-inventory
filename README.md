@@ -39,6 +39,20 @@ ruff format --check
 | `based_inventory.jobs.weekly_snapshot` | Monday, Wednesday and Friday at 16:00 UTC |
 | `scripts/post_sales_velocity.py --at-local-time 08:00` | Daily at 08:00 Pacific |
 
+The inventory snapshot reads stock at Merchdrop and checks ShipHero's
+backorder queue for Shopify, TikTok Shop and Amazon. It counts shortages on
+open individual lines as backordered. It counts reserved units as unfulfillable
+only when a different item is short, the matched warehouse allocation cannot
+ship, and the order has no other hold or partial shipment option. Unclassified
+counts whole flagged bundles separately, including any also marked ready to
+ship. The message suggests checking components with at most 100 available
+units. This stock threshold does not establish which item blocked a set.
+
+The scan can take several minutes. Slack shows the time window and number of
+orders checked. If order coverage or the kit catalog cannot be verified, the
+snapshot shows stock with an explicit warning and omits all order totals.
+Run `DRY_RUN=1 python -m based_inventory.jobs.weekly_snapshot` to preview it.
+
 The hourly check uses ShipHero's Available count at Merchdrop for online master
 SKUs in the shared inventory catalog. Retail-only items, entries without a verified
 online mapping, and discontinued items are excluded. It lists master SKUs with
