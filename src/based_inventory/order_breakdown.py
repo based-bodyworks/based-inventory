@@ -28,6 +28,7 @@ class OrderBreakdown:
     unfulfillable: Counter[str] = field(default_factory=Counter)
     bundles: Counter[str] = field(default_factory=Counter)
     ready_bundles: Counter[str] = field(default_factory=Counter)
+    unreserved_bundles: int = 0
     bundle_orders: int = 0
     checked: int = 0
     queue_changed: bool = False
@@ -107,6 +108,7 @@ def classify_orders(orders: Iterable[dict[str, Any]], kit_skus: set[str]) -> Ord
                     has_bundle = True
                     result.bundles[sku] += pending
                     if not allocated:
+                        result.unreserved_bundles += pending
                         short_skus.add(sku)
                     else:
                         # A kit can carry a backorder flag even when reserved.

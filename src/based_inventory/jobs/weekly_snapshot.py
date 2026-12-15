@@ -300,13 +300,18 @@ def _bundle_summary(
         "ShipHero flagged whole sets without identifying which items, if any, are short. "
         "Both unit counts exclude these bundles.",
     ]
+    ready = info.ready_bundles.total()
+    other = count - info.unreserved_bundles - ready
+    status = [
+        f"{info.unreserved_bundles:,} without a bundle reservation",
+        f"{ready:,} marked ready to ship",
+    ]
+    if other:
+        status.append(f"{other:,} with a reservation but no ready confirmation")
+    lines.append("  ·  ".join(status))
     definitions = {kit.sku: kit for kit in kits}
     # Limit the length of the block even if the catalog grows. Current
     # availability is an investigation lead, never a per-order assignment.
-    if info.ready_bundles:
-        lines.append(
-            f"ShipHero also marks {info.ready_bundles.total():,} of these bundles as ready to ship."
-        )
     top = info.bundles.most_common(5)
     for sku, units in top:
         kit = definitions[sku]
@@ -315,19 +320,19 @@ def _bundle_summary(
         name = escape(name[:97] + "…" if len(name) > 98 else name, quote=False).replace("*", "")
         if info.ready_bundles[sku]:
             name += f" ({info.ready_bundles[sku]:,} ready)"
-        sold_out = sorted(
+        low_stock = sorted(
             {
-                products[key].name
+                (products[key].available, products[key].name)
                 for key, _ in kit.components
-                if key in products and products[key].available <= 0
+                if key in products and products[key].available <= 100
             }
         )
         hint = ""
-        if sold_out and info.ready_bundles[sku] < units:
-            label = ", ".join(sold_out[:4])
-            if len(sold_out) > 4:
-                label += f" and {len(sold_out) - 4} more"
-            hint = f"\n     Check {label} first (no sellable stock)."
+        if low_stock and info.ready_bundles[sku] < units:
+            label = ", ".join(f"{name} ({qty:,} available)" for qty, name in low_stock[:4])
+            if len(low_stock) > 4:
+                label += f" and {len(low_stock) - 4} more"
+            hint = f"\n     Check {label} first."
         lines.append(f"• *{units:,}*  ·  {name}{hint}")
     remaining = count - sum(units for _, units in top)
     if remaining:
@@ -370,7 +375,7 @@ def build_snapshot_blocks(
             [
                 section(
                     f"*Backordered*  ·  *{_quantity(short, 'unit')}* marked short on individual order lines.\n"
-                    f"*Unfulfillable*  ·  *{_quantity(waiting, 'unit')}* reserved in stock but waiting for another item in the order."
+                    f"*Unfulfillable*  ·  *{_quantity(waiting, 'unit')}* in stock and set aside for orders waiting on another item."
                 ),
                 section(
                     _bundle_summary(breakdown, kits or [], {p.sku: p for p in products if p.sku})

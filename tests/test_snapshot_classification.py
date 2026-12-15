@@ -233,6 +233,34 @@ def test_multiple_unresolved_kits_per_order_only_count_the_order_once(snapshot):
     assert "*2 bundles* across *1 order* (50.0%" in text
 
 
+def test_explains_which_bundles_need_review_without_guessing_a_shortage(snapshot):
+    ready = order(item(KIT, short=12, allocated=1, pending=1))
+    ready["allocations"][0]["ready_to_ship"] = True
+    text = snapshot(
+        ready,
+        order(item(KIT, short=13, pending=2)),
+        order(item(KIT, short=12, allocated=1, pending=1)),
+    )
+    assert "4 bundles" in text and "2 without a bundle reservation" in text
+    assert (
+        "1 marked ready to ship" in text
+        and "1 with a reservation but no ready confirmation" in text
+    )
+    assert "Check Pomade (0 available) first" in text
+    assert text.count("*0 units*") == 2
+
+
+@pytest.mark.parametrize(("qty", "show_hint"), [(1, True), (100, True), (101, False)])
+def test_low_stock_is_only_a_lead_for_investigating_a_set(snapshot, qty, show_hint):
+    stock = [
+        WarehouseStock("DUO", 0, 0, 0, 0, 0, 0, "Shower Duo", False),
+        WarehouseStock("C", 200, qty, 0, 0, 0, 0, "Conditioner", False),
+    ]
+    text = snapshot(order(item("DUO", short=2, pending=1)), extra_stock=stock)
+    assert (f"Check Conditioner ({qty} available)" in text) is show_hint
+    assert "*0 units* marked short" in text
+
+
 @pytest.mark.parametrize("bad", [None, -1, 2.0, True, 42])
 def test_bad_item_counts_do_not_publish_as_backorders(snapshot, bad):
     line = item(POMADE, short=1)

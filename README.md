@@ -45,7 +45,8 @@ open individual lines as backordered. It counts reserved units as unfulfillable
 only when a different item is short, the matched warehouse allocation cannot
 ship, and the order has no other hold or partial shipment option. Unclassified
 counts whole flagged bundles separately, including any also marked ready to
-ship. Components with no sellable stock are leads for investigation.
+ship. The message suggests checking components with at most 100 available
+units. This stock threshold does not establish which item blocked a set.
 
 The scan can take several minutes. Slack shows the time window and number of
 orders checked. If order coverage or the kit catalog cannot be verified, the
