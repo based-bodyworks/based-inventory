@@ -562,9 +562,20 @@ def _run(cfg: Config) -> None:
     registry = build_registry(kits, stock, COMPONENTS_PATH)
 
     # Some website sets have a warehouse row but no ShipHero kit flag.
+    # The registry can find sets by substring. Only use an exact component
+    # name or its pinned SKU when suggesting products to check in Slack.
+    stock_names = {s.sku: s.product_name.strip().casefold() for s in stock}
     for bundle in registry.bundles:
         if bundle.source != "shiphero":
-            components = tuple((sku, qty) for sku, _, qty in bundle.components_resolved if sku)
+            components = tuple(
+                (sku, qty)
+                for sku, name, qty in bundle.components_resolved
+                if sku
+                and (
+                    aliases.get(name, {}).get("sku") == sku
+                    or (sku not in aliased_skus and stock_names[sku] == name.strip().casefold())
+                )
+            )
             kits.append(KitDefinition(bundle.bundle_sku, bundle.bundle_name, components, False))
 
     scan = ScanCoverage()

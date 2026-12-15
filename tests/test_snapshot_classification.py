@@ -294,6 +294,15 @@ def test_missing_product_does_not_borrow_another_variants_units(snapshot):
     assert "*6 units* marked short" in text and "account for 4 backordered" in text
 
 
+def test_missing_set_component_never_suggests_a_similarly_named_product(snapshot):
+    stock = [
+        WarehouseStock("DUO", 0, 0, 0, 0, 0, 0, "Shower Duo", False),
+        WarehouseStock("BB-LEAVEIN-ONE", 4, 0, 0, 5, 0, 0, "Leave-In Conditioner", False),
+    ]
+    text = snapshot(order(item("DUO", short=1)), extra_stock=stock)
+    assert "Shower Duo" in text and "Check Leave-In Conditioner" not in text
+
+
 def test_digital_gift_does_not_block_a_physical_product(snapshot):
     text = snapshot(
         order(
