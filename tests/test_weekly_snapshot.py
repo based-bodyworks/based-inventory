@@ -96,7 +96,12 @@ def test_snapshot_renders_categories() -> None:
     assert "Body Care Set" not in combined
 
     legend = blocks[-1]["elements"][0]["text"]
-    assert "5K+" in legend
+    assert "🟢 5,001+" in legend
+    assert "📊 1,001 to 5,000" in legend
+    assert "🟡 751 to 1,000" in legend
+    assert "🟠 501 to 750" in legend
+    assert "🔴 101 to 500" in legend
+    assert "🚨 100 or fewer" in legend
     assert "Oversold" in legend
     assert "ShipHero" in legend
 

@@ -47,6 +47,7 @@ from based_inventory.snapshot_orders import ScanCoverage, iter_backorder_orders
 logger = logging.getLogger(__name__)
 
 LOW = 1000
+CRITICAL_AVAILABLE = 100
 
 # Amazon US marketplace ID; only marketplace currently in scope for FBA visibility.
 US_MARKETPLACE_ID = "ATVPDKIKX0DER"
@@ -223,7 +224,7 @@ def _emoji(available: int, backorder: int = 0, on_hand: int | None = None) -> st
         return "⛔"
     if available <= 0 and backorder > 0:
         return "🚨"
-    if available <= 100:
+    if available <= CRITICAL_AVAILABLE:
         return "🚨"
     if available <= 500:
         return "🔴"
@@ -309,6 +310,10 @@ def _bundle_summary(
     if other:
         status.append(f"{other:,} with a reservation but no ready confirmation")
     lines.append("  ·  ".join(status))
+    lines.append(
+        f"Check items with {CRITICAL_AVAILABLE} or fewer available first. "
+        "Low stock alone doesn't prove which item held up an order."
+    )
     definitions = {kit.sku: kit for kit in kits}
     # Limit the length of the block even if the catalog grows. Current
     # availability is an investigation lead, never a per-order assignment.
@@ -324,7 +329,7 @@ def _bundle_summary(
             {
                 (products[key].available, products[key].name)
                 for key, _ in kit.components
-                if key in products and products[key].available <= 100
+                if key in products and products[key].available <= CRITICAL_AVAILABLE
             }
         )
         hint = ""
@@ -393,7 +398,8 @@ def build_snapshot_blocks(
     blocks.append(
         context(
             "Colors show *available* units (sellable stock). "
-            "🟢 5K+  ·  📊 1,001 to 5,000  ·  🟡 ≤1K  ·  🟠 ≤750  ·  🔴 ≤500  ·  🚨 ≤100  ·  "
+            "🟢 5,001+  ·  📊 1,001 to 5,000  ·  🟡 751 to 1,000  ·  🟠 501 to 750  ·  "
+            f"🔴 {CRITICAL_AVAILABLE + 1} to 500  ·  🚨 {CRITICAL_AVAILABLE} or fewer  ·  "
             "⛔ Oversold (negative on hand)\n"
             "ShipHero  ·  FBA shows US stock held by Amazon. "
             "Only individual items count as backordered. Unfulfillable counts exclude "

@@ -258,6 +258,8 @@ def test_low_stock_is_only_a_lead_for_investigating_a_set(snapshot, qty, show_hi
     ]
     text = snapshot(order(item("DUO", short=2, pending=1)), extra_stock=stock)
     assert (f"Check Conditioner ({qty} available)" in text) is show_hint
+    if show_hint:
+        assert "100 or fewer available" in text and "doesn't prove" in text
     assert "*0 units* marked short" in text
 
 
