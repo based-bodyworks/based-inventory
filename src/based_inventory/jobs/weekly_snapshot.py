@@ -1,4 +1,4 @@
-"""Mon/Wed/Fri 9am PT: post full inventory snapshot to Slack.
+"""Mon/Wed/Fri at 16:00 UTC: post full inventory snapshot to Slack.
 
 Cadence was Fridays-only until 2026-05-08; bumped to 3x/week so backorder
 buildup is visible mid-week instead of waiting until the next Friday.
@@ -10,8 +10,8 @@ AUDIT_LAYOUT product names to ShipHero SKUs via the BundleRegistry's
 substring-fallback name matcher.
 
 Tracks every sellable variant across 6 categories at the trusted-single
-level (32 rows as of 2026-10-31). Bundles excluded; their cover is pinned
-by lowest component (per the weekend-merch report).
+level (32 rows as of 2026-10-31). Unresolved kits are counted separately
+as whole bundles, never assigned to their individual components.
 
 ONE ROW PER VARIANT: scent and size variants each get their own row rather
 than being summed into one product row. Aggregating masked real stockouts
@@ -22,18 +22,27 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from dataclasses import dataclass
+from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from based_inventory.config import Config
 from based_inventory.discontinued import DiscontinuedFilter
 from based_inventory.jobs._common import run_job
+from based_inventory.order_breakdown import OrderBreakdown, classify_orders
 from based_inventory.registry import _name_matches, build_registry
-from based_inventory.shiphero import MERCHDROP_WAREHOUSE_ID, ShipHeroClient, WarehouseStock
+from based_inventory.shiphero import (
+    MERCHDROP_WAREHOUSE_ID,
+    KitDefinition,
+    ShipHeroClient,
+    WarehouseStock,
+)
 from based_inventory.shiphero_auth import resolve_access_token
 from based_inventory.slack import SlackClient, context, divider, header, section
+from based_inventory.snapshot_orders import ScanCoverage, iter_backorder_orders
 
 logger = logging.getLogger(__name__)
 
@@ -102,16 +111,15 @@ ALIASES_PATH = DATA_DIR / "audit-aliases.json"
 
 @dataclass(init=False)
 class ProductLine:
-    """One row in the weekly audit. Carries the three load-bearing inventory
-    numbers from ShipHero so the renderer can tell whether a SKU is actually
-    sellable (vs just physically present).
+    """One product in the recurring snapshot. Stock comes from the warehouse.
+    Order counts come from the individual open lines on flagged sales orders.
 
     - on_hand: physical units in warehouse (what ShipHero shows as inventory).
     - available: sellable / unallocated units (on_hand minus allocated minus
       reserved). This is the right risk signal: a SKU with 4,724 on_hand but
       0 available is fully promised to existing orders, not safe to promote.
-    - backorder: queued customer demand against this SKU (units already owed
-      to customers when we can't fulfill from current stock).
+    - backorder: units explicitly short on individual order lines.
+    - unfulfillable: reserved units waiting on a different product.
 
     Constructor accepts the legacy `qty=` kwarg for back-compat with older
     tests + call sites; if neither `on_hand` nor `qty` is supplied, defaults
@@ -125,6 +133,7 @@ class ProductLine:
     affected_bundles: list[str]
     available: int
     backorder: int
+    unfulfillable: int
     fba_qty: int | None
     fetch_error: bool
 
@@ -139,6 +148,7 @@ class ProductLine:
         qty: int | None = None,
         fba_qty: int | None = None,
         fetch_error: bool = False,
+        unfulfillable: int = 0,
     ) -> None:
         resolved_on_hand = on_hand if on_hand is not None else (qty if qty is not None else 0)
         self.name = name
@@ -147,6 +157,7 @@ class ProductLine:
         self.affected_bundles = affected_bundles
         self.available = available if available is not None else resolved_on_hand
         self.backorder = backorder
+        self.unfulfillable = unfulfillable
         self.fba_qty = fba_qty
         self.fetch_error = fetch_error
 
@@ -234,10 +245,15 @@ RISK_AVAILABLE_LOW = 1000
 def _is_risk(line: ProductLine) -> bool:
     """A row is 'at risk' (expanded format) when any of:
     - available is at or below the low-stock threshold,
-    - backorder queue exists (any positive value),
+    - confirmed short or waiting units exist,
     - on_hand is physically negative (oversold).
     """
-    return line.available <= RISK_AVAILABLE_LOW or line.backorder > 0 or line.on_hand < 0
+    return (
+        line.available <= RISK_AVAILABLE_LOW
+        or line.backorder > 0
+        or line.unfulfillable > 0
+        or line.on_hand < 0
+    )
 
 
 def _render_line(line: ProductLine) -> str:
@@ -249,17 +265,15 @@ def _render_line(line: ProductLine) -> str:
     emoji = _emoji(line.available, line.backorder, line.on_hand)
 
     if _is_risk(line):
-        # Expanded: show the full stock picture so a reader can tell whether
-        # there's real sellable inventory vs. just on_hand that's already
-        # spoken for. Format matches the brief: `🚨 Conditioner: 4,724 on
-        # hand · 0 available · 6,080 backordered`.
         parts = [
             f"*{line.on_hand:,}* on hand",
             f"*{line.available:,}* available",
         ]
         if line.backorder > 0:
             parts.append(f"*{line.backorder:,}* backordered")
-        text = f"{emoji} {line.name}: " + "  ·  ".join(parts)
+        if line.unfulfillable:
+            parts.append(f"*{line.unfulfillable:,}* unfulfillable")
+        text = f"{emoji} {line.name}  ·  " + "  ·  ".join(parts)
     else:
         # Healthy: compact; lead with sellable (`available`), not on_hand.
         text = f"{emoji} {line.name}: *{line.available:,}* available"
@@ -269,18 +283,102 @@ def _render_line(line: ProductLine) -> str:
     return text
 
 
-def build_snapshot_blocks(
-    sections: list[tuple[str, list[ProductLine]]], date_str: str
-) -> list[dict[str, Any]]:
-    total = sum(len(lines) for _, lines in sections)
-    blocks: list[dict[str, Any]] = [
-        header("📦 Inventory Snapshot"),
-        section(
-            f"Tracking *{total}* products at *single-SKU level* (ShipHero source of truth)\n"
-            f"Bundles excluded; constrained by lowest component  |  🗓️ {date_str}"
-        ),
-        divider(),
+def _quantity(n: int, noun: str) -> str:
+    return f"{n:,} {noun}" + ("" if n == 1 else "s")
+
+
+def _bundle_summary(
+    info: OrderBreakdown, kits: list[KitDefinition], products: dict[str, ProductLine]
+) -> str:
+    count = info.bundles.total()
+    if not count:
+        return "*Unclassified*  ·  No flagged bundles need a component breakdown."
+    share = info.bundle_orders / info.checked
+    lines = [
+        f"*Unclassified*  ·  *{_quantity(count, 'bundle')}* across "
+        f"*{_quantity(info.bundle_orders, 'order')}* ({share:.1%} of orders checked)",
+        "ShipHero flagged whole sets without identifying which items, if any, are short. "
+        "Both unit counts exclude these bundles.",
     ]
+    definitions = {kit.sku: kit for kit in kits}
+    # Limit the length of the block even if the catalog grows. Current
+    # availability is an investigation lead, never a per-order assignment.
+    if info.ready_bundles:
+        lines.append(
+            f"ShipHero also marks {info.ready_bundles.total():,} of these bundles as ready to ship."
+        )
+    top = info.bundles.most_common(5)
+    for sku, units in top:
+        kit = definitions[sku]
+        name = " ".join((kit.name or sku).removeprefix("BASED ").split())
+        name = name.split(" | ", 1)[0]
+        name = escape(name[:97] + "…" if len(name) > 98 else name, quote=False).replace("*", "")
+        if info.ready_bundles[sku]:
+            name += f" ({info.ready_bundles[sku]:,} ready)"
+        sold_out = sorted(
+            {
+                products[key].name
+                for key, _ in kit.components
+                if key in products and products[key].available <= 0
+            }
+        )
+        hint = ""
+        if sold_out and info.ready_bundles[sku] < units:
+            label = ", ".join(sold_out[:4])
+            if len(sold_out) > 4:
+                label += f" and {len(sold_out) - 4} more"
+            hint = f"\n     Check {label} first (no sellable stock)."
+        lines.append(f"• *{units:,}*  ·  {name}{hint}")
+    remaining = count - sum(units for _, units in top)
+    if remaining:
+        lines.append(f"• {_quantity(remaining, 'bundle')} across other sets")
+    return "\n".join(lines)
+
+
+def build_snapshot_blocks(
+    sections: list[tuple[str, list[ProductLine]]],
+    date_str: str,
+    *,
+    breakdown: OrderBreakdown | None = None,
+    kits: list[KitDefinition] | None = None,
+) -> list[dict[str, Any]]:
+    products = [line for _, lines in sections for line in lines if line.sku]
+    blocks = [
+        header("📦 Inventory Snapshot"),
+        section(f"*{date_str}*  ·  Merchdrop  ·  {_quantity(len(products), 'product')}"),
+    ]
+    if breakdown is None:
+        blocks.append(
+            section(
+                "⚠️ *Order breakdown unavailable.* ShipHero stock is shown without order counts."
+            )
+        )
+    else:
+        short = breakdown.backordered.total()
+        waiting = breakdown.unfulfillable.total()
+        outside_short = short - sum(line.backorder for line in products)
+        outside_waiting = waiting - sum(line.unfulfillable for line in products)
+        scope = f"Checked {_quantity(breakdown.checked, 'flagged order')} from Shopify, TikTok Shop and Amazon."
+        if breakdown.queue_changed:
+            scope += " The queue changed during the scan. Totals cover the orders checked."
+        if outside_short or outside_waiting:
+            scope += (
+                f"\nItems outside the stock rows below account for {outside_short:,} backordered "
+                f"and {outside_waiting:,} unfulfillable units in the totals."
+            )
+        blocks.extend(
+            [
+                section(
+                    f"*Backordered*  ·  *{_quantity(short, 'unit')}* marked short on individual order lines.\n"
+                    f"*Unfulfillable*  ·  *{_quantity(waiting, 'unit')}* reserved in stock but waiting for another item in the order."
+                ),
+                section(
+                    _bundle_summary(breakdown, kits or [], {p.sku: p for p in products if p.sku})
+                ),
+                context(scope),
+            ]
+        )
+    blocks.append(divider())
 
     for category, lines in sections:
         body = "*" + category + "*\n" + "\n".join(_render_line(line) for line in lines)
@@ -289,12 +387,12 @@ def build_snapshot_blocks(
     blocks.append(divider())
     blocks.append(
         context(
-            "Tiers driven by *available* (sellable units after allocation), not on_hand. "
-            "🟢 5K+  ·  📊 1K-5K  ·  🟡 ≤1K  ·  🟠 ≤750  ·  🔴 ≤500  ·  🚨 ≤100  ·  "
-            "⛔ Oversold (physical-negative).  At-risk rows expand to on-hand · available · "
-            "backordered so you can tell when on-hand is already promised to existing orders.  "
-            "·  source: ShipHero (Merchdrop)  ·  🅰️  FBA = Amazon US-marketplace on-hand "
-            "(only shown for SKUs with FBA listings; full FBA breakdown requires Amazon SP-API)"
+            "Colors show *available* units (sellable stock). "
+            "🟢 5K+  ·  📊 1,001 to 5,000  ·  🟡 ≤1K  ·  🟠 ≤750  ·  🔴 ≤500  ·  🚨 ≤100  ·  "
+            "⛔ Oversold (negative on hand)\n"
+            "ShipHero  ·  FBA shows US stock held by Amazon. "
+            "Only individual items count as backordered. Unfulfillable counts exclude "
+            "orders on hold or eligible to ship in parts."
         )
     )
     return blocks
@@ -379,6 +477,10 @@ def _affected_bundle_names(skus: tuple[str, ...], registry) -> list[str]:
     return sorted(set(out))
 
 
+def _pacific_now() -> datetime:
+    return datetime.now(ZoneInfo("America/Los_Angeles"))
+
+
 def _run(cfg: Config) -> None:
     access_token = resolve_access_token(
         refresh_token=cfg.shiphero_refresh_token,
@@ -389,8 +491,15 @@ def _run(cfg: Config) -> None:
     aliases = _load_aliases(ALIASES_PATH)
     slack = SlackClient(cfg.slack_bot_token, cfg.slack_channel, dry_run=cfg.dry_run)
 
+    started = _pacific_now()
+    try:
+        kits = client.fetch_all_kits(max_calls=80, require_complete=True)
+        catalog_ok = bool(kits)
+    except (RuntimeError, ValueError, TypeError, KeyError) as exc:
+        logger.error("Kit catalog unavailable (%s)", type(exc).__name__)
+        kits = []
+        catalog_ok = False
     stock = client.fetch_warehouse_stock(warehouse_id=MERCHDROP_WAREHOUSE_ID)
-    kits = client.fetch_all_kits()
 
     # Fill in component SKUs missing from page-1 fetch (so name match has them).
     component_skus = {c[0] for k in kits for c in k.components}
@@ -432,7 +541,36 @@ def _run(cfg: Config) -> None:
             backfill_failures.add(sku)
             logger.warning("Alias backfill failed for SKU %s: %s", sku, exc)
 
+    # A kit flag is enough to withhold a component split, even for a
+    # warehouse listing without a complete recipe in the kit catalog.
+    known_kits = {kit.sku for kit in kits}
+    for row in stock:
+        if row.is_kit and row.sku not in known_kits:
+            kits.append(KitDefinition(row.sku, row.product_name, (), False))
+            known_kits.add(row.sku)
     registry = build_registry(kits, stock, COMPONENTS_PATH)
+
+    # Some website sets have a warehouse row but no ShipHero kit flag.
+    for bundle in registry.bundles:
+        if bundle.source != "shiphero":
+            components = tuple((sku, qty) for sku, _, qty in bundle.components_resolved if sku)
+            kits.append(KitDefinition(bundle.bundle_sku, bundle.bundle_name, components, False))
+
+    scan = ScanCoverage()
+    try:
+        if not catalog_ok:
+            raise RuntimeError("Cannot classify orders without a complete kit catalog")
+        order_client = ShipHeroClient(
+            token=access_token, api_url=cfg.shiphero_api_url, min_credits_floor=2450
+        )
+        breakdown = classify_orders(
+            iter_backorder_orders(order_client, coverage=scan), {k.sku for k in kits}
+        )
+        breakdown.queue_changed = scan.initial_count != scan.observed_count
+    except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+        # Never substitute partial counts or the raw warehouse queue.
+        logger.error("Order breakdown unavailable (%s)", type(exc).__name__)
+        breakdown = None
 
     by_name: dict[str, list[WarehouseStock]] = {}
     by_sku: dict[str, WarehouseStock] = {}
@@ -476,13 +614,24 @@ def _run(cfg: Config) -> None:
         # the alias couldn't resolve through no fault of the data itself.
         return all(s in backfill_failures and s not in by_sku for s in alias_skus)
 
+    displayed: set[str] = set()
     sections: list[tuple[str, list[ProductLine]]] = []
     for category, names in AUDIT_LAYOUT:
         lines: list[ProductLine] = []
         for name in names:
+            # A fuzzy match for Conditioner must never borrow the stock or
+            # order counts pinned to Leave-In Conditioner, or vice versa.
             resolved = _resolve_to_stock(
-                name, by_name, by_sku, registry.bundle_skus, discontinued, aliases
+                name,
+                by_name,
+                by_sku,
+                registry.bundle_skus | aliased_skus | displayed,
+                discontinued,
+                aliases,
             )
+            if resolved and displayed.intersection(resolved.skus):
+                logger.warning("Duplicate snapshot product mapping for %s", name)
+                resolved = None
             if resolved is None:
                 lines.append(
                     ProductLine(
@@ -494,12 +643,18 @@ def _run(cfg: Config) -> None:
                     )
                 )
                 continue
+            displayed.update(resolved.skus)
             lines.append(
                 ProductLine(
                     name=name,
                     on_hand=resolved.on_hand,
                     available=resolved.available,
-                    backorder=resolved.backorder,
+                    backorder=sum(breakdown.backordered[s] for s in resolved.skus)
+                    if breakdown
+                    else 0,
+                    unfulfillable=sum(breakdown.unfulfillable[s] for s in resolved.skus)
+                    if breakdown
+                    else 0,
                     sku=resolved.primary_sku,
                     affected_bundles=_affected_bundle_names(resolved.skus, registry),
                     fba_qty=_fba_qty_for(resolved.skus),
@@ -507,10 +662,15 @@ def _run(cfg: Config) -> None:
             )
         sections.append((category, lines))
 
-    date_str = time.strftime("%b %d, %Y")
-    blocks = build_snapshot_blocks(sections, date_str)
-    fallback = f"📦 Inventory Snapshot: {date_str}"
-    slack.post_message(fallback, blocks)
+    finished = _pacific_now()
+    end_format = "%b %d, %Y %I:%M %p" if started.date() != finished.date() else "%I:%M %p"
+    date_str = f"{started:%b %d, %Y}  ·  {started:%I:%M %p} to {finished:{end_format}} PT"
+    blocks = build_snapshot_blocks(sections, date_str, breakdown=breakdown, kits=kits)
+    fallback = f"📦 Inventory Snapshot  ·  {date_str}"
+    if breakdown is None:
+        fallback += "  ·  Order breakdown unavailable"
+    if not slack.post_message(fallback, blocks):
+        raise RuntimeError("Inventory snapshot delivery failed")
 
 
 def main() -> None:
